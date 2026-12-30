@@ -1167,6 +1167,19 @@ impl GameBoost {
         let excluded = settings.list_of("gameBoostExcludedGames");
         let fg_row = rows.iter().find(|r| r.pid == foreground && r.editable);
         let fg_is_game = fg_row.map(|r| is_game(&r.name, &r.path, &manual, &excluded)).unwrap_or(false);
+        // A game listed under "manual games" counts as the active game as long as it is running,
+        // even while the user has alt-tabbed to YGY to look at the panel.
+        let manual_row = if fg_is_game {
+            None
+        } else {
+            rows.iter().find(|r| {
+                r.editable
+                    && matches_entries(&manual, &normalize_exe(&r.name), &r.path)
+                    && !matches_entries(&excluded, &normalize_exe(&r.name), &r.path)
+            })
+        };
+        let fg_row = if fg_is_game { fg_row } else { manual_row };
+        let fg_is_game = fg_row.is_some();
 
         if !enabled {
             let detected = if auto_enable && !self.auto_suppressed && fg_is_game { fg_row } else { None };

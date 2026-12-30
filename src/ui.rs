@@ -20,7 +20,6 @@ const FIELD: Color32 = Color32::from_rgb(0x2b, 0x2b, 0x2f);
 const TEXT: Color32 = Color32::from_rgb(0xf3, 0xf3, 0xf4);
 const MUTED: Color32 = Color32::from_rgb(0xaa, 0xaa, 0xb0);
 const ACCENT: Color32 = Color32::from_rgb(0xb9, 0xdd, 0xf3);
-const TRACK: Color32 = Color32::from_rgb(0x2f, 0x7d, 0xf6);
 const THUMB: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8f);
 const DOT_ON: Color32 = Color32::from_rgb(0x8f, 0xd6, 0xb0);
 const DOT_OFF: Color32 = Color32::from_rgb(0x9a, 0x9a, 0xa2);
@@ -28,7 +27,7 @@ const DOT_NA: Color32 = Color32::from_rgb(0x66, 0x66, 0x6d);
 const WARN: Color32 = Color32::from_rgb(0xf0, 0xa0, 0x8a);
 const GOOD: Color32 = Color32::from_rgb(0x9c, 0xd8, 0xb7);
 
-const PAGES: [&str; 10] = ["总览", "进程", "CPU 掩码", "规则", "电源", "诊断", "活动", "系统微调", "中断", "设置"];
+const PAGES: [&str; 9] = ["进程", "CPU 掩码", "规则", "电源", "诊断", "活动", "系统微调", "中断", "设置"];
 const PAGE_COPY: [(&str, &str, &str); 9] = [
     ("01 / PROCESSES", "进程", "实时查看进程、CPU 占用、工作集与当前优先级。"),
     ("02 / CPU SETS", "CPU 掩码", "按 Windows 处理器组选择逻辑 CPU，并将选中的核心用于规则。"),
@@ -122,19 +121,22 @@ fn capsule_scroll(ui: &mut Ui, id: &'static str, offset: &mut f32, add: impl FnO
     let max_off = (content_h - view_h).max(0.0);
     *offset = out.state.offset.y.clamp(0.0, max_off);
 
-    let bar_rect = Rect::from_min_max(pos2(full.right() - bar_w, full.top() + 2.0), pos2(full.right() - 2.0, full.bottom() - 2.0));
+    // The capsule only spans the content itself (never the empty space below it),
+    // so it can never overlap whatever sits underneath the scroll area.
+    let track_h = content_h.min(view_h).max(1.0);
+    let bar_rect = Rect::from_min_max(pos2(full.right() - bar_w, full.top() + 2.0), pos2(full.right() - 2.0, full.top() + 2.0 + track_h));
     let painter = ui.painter_at(full);
-    painter.rect_filled(bar_rect, Rounding::same(bar_w / 2.0), TRACK);
+    // Track blends into the page background: only the grey capsule thumb is drawn.
     let span = (bar_rect.height() - 4.0).max(1.0);
     let min_thumb = 40.0_f32.min(span);
     let thumb_h = if max_off > 0.5 { (span * (view_h / content_h.max(1.0))).clamp(min_thumb, span) } else { span };
     let frac = if max_off > 0.5 { (*offset / max_off).clamp(0.0, 1.0) } else { 0.0 };
     let top = bar_rect.top() + 2.0 + (span - thumb_h) * frac;
-    let thumb_rect = Rect::from_min_size(pos2(bar_rect.left() + 1.5, top), vec2(bar_rect.width() - 3.0, thumb_h));
+    let thumb_rect = Rect::from_min_size(pos2(bar_rect.left() + 2.0, top), vec2(bar_rect.width() - 4.0, thumb_h));
     paint_thumb(&painter, thumb_rect);
 
     if max_off > 0.5 {
-        let hit = Rect::from_min_max(pos2(full.right() - bar_w - 3.0, full.top()), pos2(full.right(), full.bottom()));
+        let hit = Rect::from_min_max(pos2(full.right() - bar_w - 3.0, bar_rect.top() - 2.0), pos2(full.right(), bar_rect.bottom() + 2.0));
         let resp = ui.interact(hit, ui.id().with((id, "capsule-bar")), Sense::click_and_drag());
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -202,7 +204,6 @@ pub struct App {
     snap: Snapshot,
     snap_seq: u64,
     page: usize,
-    scene: Option<(TextureHandle, egui::Vec2)>,
     emblem: Option<(TextureHandle, egui::Vec2)>,
     icon: Option<TextureHandle>,
     toast_seen: u64,
@@ -315,7 +316,6 @@ impl App {
         style.spacing.interact_size.y = 28.0;
         ctx.set_style(style);
 
-        let scene = load_texture(ctx, "scene", include_bytes!("../assets/scene-native.png"));
         let emblem = load_texture(ctx, "emblem", include_bytes!("../assets/hero-emblem.png"));
         let icon = load_texture(ctx, "icon", include_bytes!("../assets/ygy-icon.png")).map(|(t, _)| t);
 
@@ -331,7 +331,6 @@ impl App {
             snap: Snapshot::empty(),
             snap_seq: u64::MAX,
             page: 0,
-            scene,
             emblem,
             icon,
             toast_seen: 0,
@@ -420,107 +419,6 @@ impl App {
         ui.label(RichText::new(title.as_ref()).size(26.0).strong().color(TEXT));
         ui.label(RichText::new(copy.as_ref()).size(12.5).color(MUTED));
         ui.add_space(6.0);
-    }
-
-    // ---------------- home ----------------
-
-    fn page_home(&mut self, ui: &mut Ui, snap: &Snapshot, tx: &Sender<Cmd>) {
-        let rect = ui.max_rect();
-        let (w, h) = (rect.width(), rect.height());
-        let painter = ui.painter_at(rect);
-        if let Some((scene, ssize)) = &self.scene {
-            let fit = (w / ssize.x).max(h / ssize.y);
-            let dw = ssize.x * fit;
-            let dh = ssize.y * fit;
-            let ox = (dw - w) / 2.0;
-            let oy = (dh - h) / 2.0;
-            let uv = Rect::from_min_max(pos2(ox / dw, oy / dh), pos2((ox + w) / dw, (oy + h) / dh));
-            painter.image(scene.id(), rect, uv, Color32::WHITE);
-            // darken the lower half so title + stat strip stay readable
-            let top = rect.top() + h * 0.42;
-            let span = (rect.bottom() - top).max(1.0);
-            for i in 0..18 {
-                let t0 = i as f32 / 18.0;
-                let t1 = (i + 1) as f32 / 18.0;
-                let tm = (t0 + t1) * 0.5;
-                let a = (250.0 * tm.powf(1.35)) as u8;
-                let band = Rect::from_min_max(pos2(rect.left(), top + span * t0), pos2(rect.right(), top + span * t1 + 1.0));
-                painter.rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(13, 13, 14, a));
-            }
-            if let Some((emblem, esize)) = &self.emblem {
-                let cx = 737.0 * fit - ox + rect.left();
-                let cy = 317.0 * fit - oy + rect.top();
-                let radius = 187.0 * fit;
-                let box_side = radius * 2.0 * 1.06;
-                let scale = box_side / esize.x.max(esize.y);
-                let ew = esize.x * scale;
-                let eh = esize.y * scale;
-                let ere = Rect::from_min_size(pos2(cx - ew / 2.0, cy - eh / 2.0), vec2(ew, eh));
-                painter.image(emblem.id(), ere, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                painter.circle_stroke(pos2(cx, cy), radius, Stroke::new(2.2, Color32::from_rgba_unmultiplied(238, 238, 241, 150)));
-            }
-        } else {
-            painter.rect_filled(rect, 0.0, Color32::from_rgb(0x25, 0x25, 0x26));
-        }
-
-        let gutter = (w * 0.036).max(29.0);
-        let strip = 82.0;
-        let top = rect.bottom() - strip;
-        let heading = (w / 21.0).clamp(34.0, 58.0).min(h / 7.2);
-        painter.text(pos2(rect.left() + gutter, rect.top() + 24.0), Align2::LEFT_CENTER, "YGY / 01", FontId::proportional(11.0), Color32::from_rgb(0xde, 0xde, 0xe3));
-        painter.text(pos2(rect.right() - gutter, rect.top() + 24.0), Align2::RIGHT_CENTER, crate::i18n::tr("本机调度控制台"), FontId::proportional(11.0), Color32::from_rgb(0xde, 0xde, 0xe3));
-
-        let enabled_rules = snap.rules.iter().filter(|r| r.enabled).count();
-        let state_text = if snap.running {
-            if crate::i18n::en() { format!("●  Scheduling · {} processes matched", snap.matched) } else { format!("●  调度运行中 · {} 个进程匹配", snap.matched) }
-        } else if snap.tracked > 0 {
-            if crate::i18n::en() { format!("●  {} item(s) pending restore", snap.tracked) } else { format!("●  尚有 {} 项待恢复", snap.tracked) }
-        } else {
-            crate::i18n::tr("●  调度已暂停").to_string()
-        };
-        painter.text(pos2(rect.left() + gutter, top - 55.0 - heading * 1.25), Align2::LEFT_CENTER, state_text, FontId::proportional(12.5), ACCENT);
-        painter.text(pos2(rect.left() + gutter, top - 46.0), Align2::LEFT_BOTTOM, crate::i18n::tr("进程调度"), FontId::proportional(heading), TEXT);
-        painter.text(pos2(rect.left() + gutter, top - 20.0), Align2::LEFT_BOTTOM, crate::i18n::tr("为指定应用分配 CPU，未匹配的进程保持原样。"), FontId::proportional(13.0), Color32::from_rgb(0xdd, 0xdd, 0xe0));
-
-        // launch / stop button
-        let can_launch = snap.running || snap.tracked > 0 || enabled_rules > 0;
-        let (label, fill) = if snap.running {
-            (crate::i18n::tr("■   停止并恢复").to_string(), Color32::from_rgb(0xee, 0xee, 0xf0))
-        } else if snap.tracked > 0 {
-            (crate::i18n::tr("↻   重试恢复").to_string(), Color32::from_rgb(0xee, 0xee, 0xf0))
-        } else if can_launch {
-            (crate::i18n::tr("▶   启动调度").to_string(), Color32::from_rgb(0xee, 0xee, 0xf0))
-        } else {
-            (crate::i18n::tr("▶   启动调度").to_string(), Color32::from_rgb(0xb7, 0xb7, 0xbc))
-        };
-        let btn_rect = Rect::from_min_size(pos2(rect.right() - gutter - 220.0, top - 29.0 - 58.0), vec2(220.0, 58.0));
-        let btn = egui::Button::new(RichText::new(label).size(16.0).strong().color(Color32::from_rgb(0x10, 0x10, 0x12)))
-            .fill(fill)
-            .rounding(Rounding::same(29.0))
-            .stroke(Stroke::NONE);
-        let resp = ui.put(btn_rect, btn);
-        if resp.clicked() && can_launch {
-            let _ = tx.send(Cmd::ToggleRunning);
-        }
-
-        // stat strip
-        painter.line_segment([pos2(rect.left() + gutter, top), pos2(rect.right() - gutter, top)], Stroke::new(1.0, Color32::from_rgb(0x2c, 0x2c, 0x30)));
-        let captions = [crate::i18n::tr("逻辑 CPU"), crate::i18n::tr("当前进程"), crate::i18n::tr("已启用规则"), crate::i18n::tr("总 CPU 负载")];
-        let values = [
-            snap.cores.len().to_string(),
-            snap.processes.len().to_string(),
-            enabled_rules.to_string(),
-            fmt_opt(snap.cpu_total, "%", 0),
-        ];
-        let column = (w - 2.0 * gutter) / 4.0;
-        for i in 0..4 {
-            let x = rect.left() + gutter + i as f32 * column;
-            painter.text(pos2(x, top + 22.0), Align2::LEFT_CENTER, captions[i].as_str(), FontId::proportional(11.0), MUTED);
-            painter.text(pos2(x, top + 52.0), Align2::LEFT_CENTER, &values[i], FontId::proportional(18.0), TEXT);
-            if i > 0 {
-                painter.line_segment([pos2(x - 18.0, top + 16.0), pos2(x - 18.0, rect.bottom() - 16.0)], Stroke::new(1.0, Color32::from_rgb(0x2c, 0x2c, 0x30)));
-            }
-        }
     }
 
     // ---------------- processes ----------------
@@ -1081,7 +979,12 @@ impl App {
                     });
                     let hint = match &snap.rules_error {
                         Some(e) => if crate::i18n::en() { format!("{} rule(s) · {}", snap.rules.len(), e) } else { format!("{} 条规则 · {}", snap.rules.len(), e) },
-                        None => if crate::i18n::en() { format!("{} rule(s) · full path beats file name · {} processes matched at runtime", snap.rules.len(), snap.matched) } else { format!("{} 条规则 · 完整路径优先于文件名 · 运行中匹配 {} 个进程", snap.rules.len(), snap.matched) },
+                        None if !snap.running => if crate::i18n::en() {
+                            format!("{} rule(s) · scheduling is paused · click \"Start Scheduling\" to apply", snap.rules.len())
+                        } else {
+                            format!("{} 条规则 · 调度已暂停 · 点击“启动调度”后应用", snap.rules.len())
+                        },
+                        None => if crate::i18n::en() { format!("{} rule(s) · full path beats file name · {} process(es) matched", snap.rules.len(), snap.matched) } else { format!("{} 条规则 · 完整路径优先于文件名 · 匹配 {} 个进程", snap.rules.len(), snap.matched) },
                     };
                     ui.label(RichText::new(hint).size(11.5).color(if snap.rules_error.is_some() { WARN } else { MUTED }));
                 });
@@ -1107,23 +1010,32 @@ impl App {
                             ui.end_row();
                             for (i, r) in snap.rules.iter().enumerate() {
                                 let is_sel = selected == Some(i);
-                                let fg = if is_sel { Color32::from_rgb(0x10, 0x10, 0x12) } else { TEXT };
-                                let resp = ui.add_sized([170.0, 20.0], egui::SelectableLabel::new(is_sel, RichText::new(&r.target).size(12.0).color(fg)));
+                                let fg = if is_sel { ACCENT } else { TEXT };
+                                let boxed = Frame::none()
+                                    .fill(if is_sel { Color32::from_rgb(0x20, 0x2b, 0x37) } else { Color32::from_rgb(0x2b, 0x2b, 0x2f) })
+                                    .stroke(Stroke::new(1.0, if is_sel { ACCENT } else { Color32::from_rgb(0x40, 0x40, 0x46) }))
+                                    .rounding(Rounding::same(5.0))
+                                    .inner_margin(Margin::symmetric(6.0, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(156.0);
+                                        ui.add_sized([156.0, 16.0], egui::Label::new(RichText::new(&r.target).size(11.5).color(fg)).truncate().sense(Sense::click()))
+                                    });
+                                let resp = boxed.inner.on_hover_text(&r.target);
                                 if resp.clicked() {
                                     row_clicked = Some(i);
                                 }
                                 let scope_label = SCOPES.iter().find(|(k, _)| *k == r.scope).map(|(_, l)| crate::i18n::tr(*l)).unwrap_or_else(|| "—".to_string());
-                                ui.add_sized([46.0, 20.0], egui::Label::new(RichText::new(scope_label).size(12.0).color(MUTED)));
+                                ui.add_sized([46.0, 20.0], egui::Label::new(RichText::new(scope_label).size(12.0).color(MUTED)).truncate());
                                 let pri_label = if r.priority == "keep" { crate::i18n::tr("不改") } else { PRIORITIES.iter().position(|(k, _)| *k == r.priority).map(|i| prio_label(i + 1)).unwrap_or_else(|| "—".to_string()) };
-                                ui.add_sized([62.0, 20.0], egui::Label::new(RichText::new(pri_label).size(12.0).color(TEXT)));
+                                ui.add_sized([62.0, 20.0], egui::Label::new(RichText::new(pri_label).size(12.0).color(TEXT)).truncate());
                                 let cpu_label = CPU_KINDS.iter().find(|(k, _)| *k == r.cpu).map(|(_, l)| crate::i18n::tr(*l)).unwrap_or_else(|| "—".to_string());
-                                ui.add_sized([92.0, 20.0], egui::Label::new(RichText::new(cpu_label).size(12.0).color(TEXT)));
+                                ui.add_sized([92.0, 20.0], egui::Label::new(RichText::new(cpu_label).size(12.0).color(TEXT)).truncate());
                                 ui.add_sized([100.0, 20.0], egui::Label::new(RichText::new(if r.selection.is_empty() { "—".into() } else { r.selection.clone() }).size(12.0).color(MUTED)).truncate());
                                 let eff_label = EFFICIENCY_MODES.iter().find(|(k, _)| *k == r.efficiency).map(|(_, l)| crate::i18n::tr(*l)).unwrap_or_else(|| "—".to_string());
-                                ui.add_sized([76.0, 20.0], egui::Label::new(RichText::new(eff_label).size(12.0).color(MUTED)));
-                                ui.add_sized([46.0, 20.0], egui::Label::new(RichText::new(if r.prevent_sleep { crate::i18n::tr("是") } else { "—".to_string() }).size(12.0).color(MUTED)));
-                                ui.add_sized([42.0, 20.0], egui::Label::new(RichText::new(if r.enabled { crate::i18n::tr("启用") } else { crate::i18n::tr("停用") }).size(12.0).color(if r.enabled { DOT_ON } else { MUTED })));
-                                if ui.add(small_button(crate::i18n::tr("删除"))).clicked() {
+                                ui.add_sized([76.0, 20.0], egui::Label::new(RichText::new(eff_label).size(12.0).color(MUTED)).truncate());
+                                ui.add_sized([46.0, 20.0], egui::Label::new(RichText::new(if r.prevent_sleep { crate::i18n::tr("是") } else { "—".to_string() }).size(12.0).color(MUTED)).truncate());
+                                ui.add_sized([42.0, 20.0], egui::Label::new(RichText::new(if r.enabled { crate::i18n::tr("启用") } else { crate::i18n::tr("停用") }).size(12.0).color(if r.enabled { DOT_ON } else { MUTED })).truncate());
+                                if ui.add_sized([50.0, 20.0], small_button(crate::i18n::tr("删除"))).clicked() {
                                     delete_req = Some(i);
                                 }
                                 ui.end_row();
@@ -1149,8 +1061,10 @@ impl App {
                         egui::Grid::new("rule-form").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
                             ui.label(RichText::new(crate::i18n::tr("目标 EXE")).size(12.0).color(MUTED));
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.rule_target).hint_text(crate::i18n::tr("game.exe 或完整路径")).desired_width(180.0));
-                                if ui.add(small_button(crate::i18n::tr("浏览"))).clicked() {
+                                let gap = ui.spacing().item_spacing.x;
+                                let edit_w = (200.0 - 64.0 - gap).max(80.0);
+                                ui.add(egui::TextEdit::singleline(&mut self.rule_target).hint_text(crate::i18n::tr("game.exe 或完整路径")).desired_width(edit_w));
+                                if ui.add_sized([64.0, 26.0], small_button(crate::i18n::tr("浏览"))).clicked() {
                                     browse_target = winapi::pick_file(crate::i18n::tr("选择目标程序"), &[(crate::i18n::tr("Windows 程序"), "*.exe"), (crate::i18n::tr("所有文件"), "*.*")], Some("exe"));
                                 }
                             });
@@ -2741,6 +2655,8 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 let _ = self.tx.send(Cmd::HideToTray);
             } else {
+                // Keep the window alive until the worker has restored everything, then exit there.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 let _ = self.tx.send(Cmd::QuitAndRestore);
             }
         }
@@ -2753,18 +2669,16 @@ impl eframe::App for App {
         let tx = self.tx.clone();
         self.top_bar(ctx, &snap);
         self.footer(ctx, &snap);
-        let is_home = self.page == 0;
-        let frame = if is_home { Frame::none().fill(BG) } else { Frame::none().fill(BG).inner_margin(Margin::symmetric(22.0, 14.0)) };
+        let frame = Frame::none().fill(BG).inner_margin(Margin::symmetric(22.0, 14.0));
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| match self.page {
-            0 => self.page_home(ui, &snap, &tx),
-            1 => self.page_processes(ui, &snap, &tx),
-            2 => self.page_masks(ui, &snap, &tx),
-            3 => self.page_rules(ui, &snap, &tx),
-            4 => self.page_power(ui, &snap, &tx),
-            5 => self.page_diag(ui, &snap, &tx),
-            6 => self.page_activity(ui, &snap, &tx),
-            7 => self.page_tweaks(ui, &snap, &tx),
-            8 => self.page_interrupts(ui, &snap, &tx),
+            0 => self.page_processes(ui, &snap, &tx),
+            1 => self.page_masks(ui, &snap, &tx),
+            2 => self.page_rules(ui, &snap, &tx),
+            3 => self.page_power(ui, &snap, &tx),
+            4 => self.page_diag(ui, &snap, &tx),
+            5 => self.page_activity(ui, &snap, &tx),
+            6 => self.page_tweaks(ui, &snap, &tx),
+            7 => self.page_interrupts(ui, &snap, &tx),
             _ => self.page_settings(ui, &snap, &tx),
         });
         self.confirm_modal(ctx);
