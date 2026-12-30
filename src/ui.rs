@@ -301,7 +301,6 @@ pub struct App {
     rule_eff: usize,
     rule_assign: usize,
     rule_pattern: bool,
-    rule_enabled: bool,
     rule_prevent_sleep: bool,
     rule_editing: Option<usize>,
     rule_selected: Option<usize>,
@@ -324,7 +323,6 @@ pub struct App {
     poll_text: String,
     poll_loaded: bool,
     startup_enabled: bool,
-    startup_resume: bool,
     startup_sig: String,
     close_to_tray: bool,
     show_tray_icon: bool,
@@ -428,7 +426,6 @@ impl App {
             rule_eff: 0,
             rule_assign: 0,
             rule_pattern: false,
-            rule_enabled: true,
             rule_prevent_sleep: false,
             rule_editing: None,
             rule_selected: None,
@@ -451,7 +448,6 @@ impl App {
             poll_text: String::new(),
             poll_loaded: false,
             startup_enabled: false,
-            startup_resume: false,
             startup_sig: String::new(),
             close_to_tray: true,
             show_tray_icon: true,
@@ -956,7 +952,6 @@ impl App {
         self.rule_cpu = 0;
         self.rule_assign = 0;
         self.rule_selection.clear();
-        self.rule_enabled = true;
         self.rule_pattern = false;
         self.rule_prevent_sleep = false;
         self.rule_error.clear();
@@ -972,7 +967,6 @@ impl App {
         self.rule_cpu = CPU_KINDS.iter().position(|(k, _)| *k == r.cpu).unwrap_or(0);
         self.rule_assign = ASSIGNMENTS.iter().position(|(k, _)| *k == r.assignment).unwrap_or(0);
         self.rule_selection = r.selection.clone();
-        self.rule_enabled = r.enabled;
         self.rule_pattern = r.pattern;
         self.rule_prevent_sleep = r.prevent_sleep;
         self.rule_error.clear();
@@ -990,7 +984,8 @@ impl App {
             priority: if self.rule_priority == 0 { "keep".into() } else { PRIORITIES[self.rule_priority - 1].0.to_string() },
             cpu: cpu.to_string(),
             selection: if matches!(cpu, "cache" | "logical" | "mask") { self.rule_selection.trim().to_string() } else { String::new() },
-            enabled: self.rule_enabled,
+            // Rules are permanently active once saved; only deleting a rule disables it.
+            enabled: true,
             memory_priority: MEMORY_PRIORITIES[self.rule_mem].0.to_string(),
             io_priority: IO_PRIORITIES[self.rule_io].0.to_string(),
             efficiency: EFFICIENCY_MODES[self.rule_eff].0.to_string(),
@@ -1062,20 +1057,9 @@ impl App {
                         if ui.add(small_button(crate::i18n::tr("重载规则"))).clicked() {
                             let _ = tx2.send(Cmd::ReloadRules);
                         }
-                        if ui.add_enabled(snap.running || snap.tracked > 0 || snap.rules.iter().any(|r| r.enabled), small_button(if snap.running { crate::i18n::tr("暂停调度") } else { crate::i18n::tr("启动调度") })).clicked() {
-                            let _ = tx2.send(Cmd::ToggleRunning);
-                        }
-                        if ui.add(small_button(crate::i18n::tr("立即应用"))).clicked() {
-                            let _ = tx2.send(Cmd::ApplyRulesNow);
-                        }
                     });
                     let hint = match &snap.rules_error {
                         Some(e) => if crate::i18n::en() { format!("{} rule(s) · {}", snap.rules.len(), e) } else { format!("{} 条规则 · {}", snap.rules.len(), e) },
-                        None if !snap.running => if crate::i18n::en() {
-                            format!("{} rule(s) · scheduling is paused · click \"Start Scheduling\" to apply", snap.rules.len())
-                        } else {
-                            format!("{} 条规则 · 调度已暂停 · 点击“启动调度”后应用", snap.rules.len())
-                        },
                         None => if crate::i18n::en() { format!("{} rule(s) · full path beats file name · {} process(es) matched", snap.rules.len(), snap.matched) } else { format!("{} 条规则 · 完整路径优先于文件名 · 匹配 {} 个进程", snap.rules.len(), snap.matched) },
                     };
                     ui.label(RichText::new(hint).size(11.5).color(if snap.rules_error.is_some() { WARN } else { MUTED }));
@@ -1085,7 +1069,7 @@ impl App {
                 capsule_scroll(ui, "rules-scroll", scroll, |ui| {
                     Frame::none().fill(PANEL).rounding(Rounding::same(10.0)).inner_margin(Margin::symmetric(12.0, 7.0)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        egui::Grid::new("rule-rows").num_columns(9).spacing([10.0, 4.0]).show(ui, |ui| {
+                        egui::Grid::new("rule-rows").num_columns(8).spacing([10.0, 4.0]).show(ui, |ui| {
                             for (t, w) in [
                                 (crate::i18n::tr("目标"), 170.0),
                                 (crate::i18n::tr("时机"), 46.0),
@@ -1094,7 +1078,6 @@ impl App {
                                 (crate::i18n::tr("选择"), 100.0),
                                 (crate::i18n::tr("效率"), 76.0),
                                 (crate::i18n::tr("防睡眠"), 46.0),
-                                (crate::i18n::tr("状态"), 42.0),
                                 (crate::i18n::tr("操作"), 50.0),
                             ] {
                                 ui.add_sized([w, 18.0], egui::Label::new(RichText::new(t).size(11.0).strong().color(MUTED)));
@@ -1126,7 +1109,6 @@ impl App {
                                 let eff_label = EFFICIENCY_MODES.iter().find(|(k, _)| *k == r.efficiency).map(|(_, l)| crate::i18n::tr(*l)).unwrap_or_else(|| "—".to_string());
                                 ui.add_sized([76.0, 20.0], egui::Label::new(RichText::new(eff_label).size(12.0).color(MUTED)).truncate());
                                 ui.add_sized([46.0, 20.0], egui::Label::new(RichText::new(if r.prevent_sleep { crate::i18n::tr("是") } else { "—".to_string() }).size(12.0).color(MUTED)).truncate());
-                                ui.add_sized([42.0, 20.0], egui::Label::new(RichText::new(if r.enabled { crate::i18n::tr("启用") } else { crate::i18n::tr("停用") }).size(12.0).color(if r.enabled { DOT_ON } else { MUTED })).truncate());
                                 if ui.add_sized([50.0, 20.0], small_button(crate::i18n::tr("删除"))).clicked() {
                                     delete_req = Some(i);
                                 }
@@ -1216,7 +1198,6 @@ impl App {
                             ui.end_row();
                         });
                         ui.add_space(2.0);
-                        ui.checkbox(&mut self.rule_enabled, crate::i18n::tr("启用此规则"));
                         ui.checkbox(&mut self.rule_pattern, crate::i18n::tr("路径模式（支持 * / ?）"));
                         ui.checkbox(&mut self.rule_prevent_sleep, crate::i18n::tr("运行时阻止系统睡眠"));
                         ui.label(RichText::new(crate::i18n::tr("CPU 示例：G0:0,G0:1、G0:L0 或掩码名。高优先级会先确认；实时优先级被禁止。")).size(11.0).color(MUTED));
@@ -2249,11 +2230,10 @@ impl App {
             let poll = snap.settings.data.get("pollingIntervalMs").and_then(|v| v.as_u64()).unwrap_or(1200);
             self.poll_text = poll.to_string();
         }
-        let startup_sig = format!("{}|{}|{}", snap.startup.enabled, snap.startup.resume, snap.startup.other);
+        let startup_sig = format!("{}|{}", snap.startup.enabled, snap.startup.other);
         if startup_sig != self.startup_sig {
             self.startup_sig = startup_sig;
             self.startup_enabled = snap.startup.enabled;
-            self.startup_resume = snap.startup.resume;
         }
         let tray_sig = format!(
             "{}|{}|{}",
@@ -2271,7 +2251,6 @@ impl App {
         let mut off = self.scroll_settings;
         let mut poll_text = self.poll_text.clone();
         let mut startup_enabled = self.startup_enabled;
-        let mut startup_resume = self.startup_resume;
         let mut close_to_tray = self.close_to_tray;
         let mut show_tray_icon = self.show_tray_icon;
         let mut lang_pref = self.lang_pref.clone();
@@ -2305,15 +2284,6 @@ impl App {
                     ui.label(RichText::new(crate::i18n::tr("登录 Windows 后自动启动 YGY")).size(12.5).color(TEXT));
                     if toggle_switch(ui, startup_enabled).clicked() {
                         startup_enabled = !startup_enabled;
-                        if !startup_enabled {
-                            startup_resume = false;
-                        }
-                    }
-                    ui.add_space(14.0);
-                    ui.label(RichText::new(crate::i18n::tr("同时启用已保存的调度规则")).size(12.5).color(if startup_enabled { TEXT } else { Color32::from_rgb(0x6f, 0x6f, 0x76) }));
-                    let resp = ui.add_enabled_ui(startup_enabled, |ui| toggle_switch(ui, startup_resume)).inner;
-                    if resp.clicked() {
-                        startup_resume = !startup_resume;
                     }
                     ui.add_space(10.0);
                     if ui.add(primary_button(crate::i18n::tr("应用启动设置"))).clicked() {
@@ -2348,7 +2318,7 @@ impl App {
                         tray_apply = true;
                     }
                 });
-                ui.label(RichText::new(crate::i18n::tr("关闭主窗口后程序继续在托盘运行；可从托盘图标重新打开主窗口、启动或暂停调度、退出并恢复。")).size(11.5).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("关闭主窗口后程序继续在托盘运行；可从托盘图标重新打开主窗口、切换电源计划、退出并恢复。")).size(11.5).color(MUTED));
             });
             ui.add_space(8.0);
             card().show(ui, |ui| {
@@ -2425,13 +2395,12 @@ impl App {
                 ui.label(RichText::new(crate::i18n::tr("调度说明")).size(14.0).strong().color(TEXT));
                 ui.label(RichText::new(crate::i18n::tr("• 规则按 EXE 精确匹配或通配符匹配；完整路径优先于文件名，“始终”优先于前台/后台。")).size(12.0).color(MUTED));
                 ui.label(RichText::new(crate::i18n::tr("• CPU 分配使用 Windows CPU Sets（软）或亲和性掩码（硬）；优先级、内存优先级、I/O 优先级、效率模式均通过 Win32 进程 API 设置。")).size(12.0).color(MUTED));
-                ui.label(RichText::new(crate::i18n::tr("• 停止调度、退出程序或规则失效时，YGY 会把仍保持 YGY 写入值的字段恢复为原值。")).size(12.0).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("• 保存规则后即永久生效，直到删除；删除规则、退出程序或规则不再匹配时，YGY 会把仍保持 YGY 写入值的字段恢复为原值。")).size(12.0).color(MUTED));
             });
         });
         self.scroll_settings = off;
         self.poll_text = poll_text;
         self.startup_enabled = startup_enabled;
-        self.startup_resume = startup_resume;
         self.close_to_tray = close_to_tray;
         self.show_tray_icon = show_tray_icon;
         self.lang_pref = lang_pref.clone();
@@ -2439,7 +2408,7 @@ impl App {
             let _ = tx.send(Cmd::SetPollInterval(ms));
         }
         if startup_apply {
-            let _ = tx.send(Cmd::SetStartup { enabled: startup_enabled, resume: startup_enabled && startup_resume });
+            let _ = tx.send(Cmd::SetStartup { enabled: startup_enabled });
         }
         if tray_apply {
             let _ = tx.send(Cmd::SetTraySettings { close_to_tray, show_tray_icon });

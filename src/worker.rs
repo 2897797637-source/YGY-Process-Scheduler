@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub enum Cmd {
-    ToggleRunning,
     SetTweak { name: String, enabled: bool },
     RestoreTweaks(Option<String>),
     OpenTweakSettings(String),
@@ -36,7 +35,6 @@ pub enum Cmd {
     UpdateRule { index: usize, rule: Rule },
     DeleteRule(usize),
     ReloadRules,
-    ApplyRulesNow,
     SetPowerPlan(String),
     RestorePowerPlan,
     DeletePowerPlan(String),
@@ -90,7 +88,7 @@ pub enum Cmd {
     ImportSettings(String),
     OpenSettingsFile,
     OpenDataDir,
-    SetStartup { enabled: bool, resume: bool },
+    SetStartup { enabled: bool },
     QuitAndRestore,
     SetPollInterval(u32),
     HideToTray,
@@ -243,7 +241,6 @@ pub struct Snapshot {
     pub mem_total_mb: f64,
     pub interrupts: Vec<InterruptRow>,
     pub foreground: u32,
-    pub running: bool,
     pub tracked: usize,
     pub matched: usize,
     pub rules: Vec<Rule>,
@@ -303,7 +300,6 @@ impl Snapshot {
             mem_total_mb: 0.0,
             interrupts: Vec::new(),
             foreground: 0,
-            running: false,
             tracked: 0,
             matched: 0,
             rules: Vec::new(),
@@ -510,7 +506,6 @@ struct Worker {
     topology_error: String,
     engine: Engine,
     gameboost: GameBoost,
-    running: bool,
     own_pid: u32,
     own_session: u32,
     windows_root: String,
@@ -596,7 +591,6 @@ impl Worker {
             topology_error,
             engine: Engine::new(),
             gameboost: GameBoost::new(),
-            running: std::env::var("YGY_RESUME_RULES").map(|v| v == "1").unwrap_or(false),
             own_pid: unsafe { winapi::GetCurrentProcessId() },
             own_session: winapi::own_session(),
             windows_root: winapi::windows_root(),
@@ -672,8 +666,8 @@ impl Worker {
     }
 
     fn update_tray_tip(&mut self) {
-        let state = if self.running { crate::i18n::tr("调度运行中") } else { crate::i18n::tr("调度已暂停") };
-        let tip = format!("YGY Process Scheduler · {}", state);
+        // Scheduling is always active while YGY runs; there is no paused state.
+        let tip = format!("YGY Process Scheduler · {}", crate::i18n::tr("调度运行中"));
         if tip != self.last_tip {
             self.last_tip = tip.clone();
             crate::tray::set_tip(&tip);
@@ -878,29 +872,6 @@ impl Worker {
     fn handle(&mut self, cmd: Cmd) {
         self.dirty = true;
         match cmd {
-            Cmd::ToggleRunning => {
-                if self.running {
-                    let mut logged = false;
-                    {
-                        let activity = &mut self.activity;
-                        let mut log = |t: &str, l: &str| {
-                            push_log(activity, t, l);
-                            logged = true;
-                        };
-                        self.engine.tick(&self.rows, winapi::foreground_pid(), &self.rules, &self.cores, &self.masks, false, &mut log);
-                    }
-                    if logged {
-                        let _ = store::save_activity(&self.activity);
-                    }
-                    self.running = false;
-                    self.notify(crate::i18n::tr("调度已暂停，已恢复进程设置"));
-                } else {
-                    self.running = true;
-                    self.log(crate::i18n::tr("调度已启动。"), "info");
-                    self.notify(crate::i18n::tr("调度已启动"));
-                    self.force_tick = true;
-                }
-            }
             Cmd::SetTweak { name, enabled } => {
                 match tweaks::set_tweak(&name, enabled) {
                     Ok(st) => {
@@ -1094,12 +1065,6 @@ impl Worker {
                         }
                     }
                 }
-            }
-            Cmd::ApplyRulesNow => {
-                self.running = true;
-                self.log(crate::i18n::tr("已启动调度并立即应用规则。"), "info");
-                self.notify(crate::i18n::tr("已启动调度并应用规则"));
-                self.force_tick = true;
             }
             Cmd::SetPowerPlan(guid) => {
                 if self.power_auto {
@@ -1837,8 +1802,10 @@ impl Worker {
                 let _ = self.settings.save();
                 winapi::shell_open(&path.to_string_lossy());
             }
-            Cmd::SetStartup { enabled, resume } => {
-                match store::startup_set(enabled, enabled && resume) {
+            Cmd::SetStartup { enabled } => {
+                // Login startup always runs with scheduling active (rules are always on),
+                // so the legacy "--resume-rules" flag is no longer written.
+                match store::startup_set(enabled, false) {
                     Ok(()) => {
                         self.startup = store::startup_status();
                         let text = if enabled { crate::i18n::tr("已启用登录启动") } else { crate::i18n::tr("已关闭登录启动") };
@@ -2172,11 +2139,8 @@ impl Worker {
                 push_log(activity, t, l);
                 logged = true;
             };
-            if self.running {
-                self.engine.tick(&rows, foreground, &self.rules, &self.cores, &self.masks, true, &mut log);
-            } else if self.engine.tracked() > 0 {
-                self.engine.tick(&rows, foreground, &self.rules, &self.cores, &self.masks, false, &mut log);
-            }
+            // Saved rules are always applied on every tick; there is no start/pause state.
+            self.engine.tick(&rows, foreground, &self.rules, &self.cores, &self.masks, true, &mut log);
             self.gameboost.tick(&rows, foreground, &mut self.settings, &self.cores, &self.brand, &mut log);
         }
         let desired_awake = if self.awake == "display" {
@@ -2224,7 +2188,6 @@ impl Worker {
             mem_total_mb: self.mem_total_mb,
             interrupts: self.interrupts.clone(),
             foreground: self.foreground,
-            running: self.running,
             tracked: self.engine.tracked(),
             matched: self.engine.matched,
             rules: self.rules.clone(),

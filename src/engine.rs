@@ -75,6 +75,9 @@ pub struct Rule {
     pub cpu: String,
     #[serde(default)]
     pub selection: String,
+    /// Legacy flag kept only for rules.json compatibility. A saved rule is
+    /// permanently active until deleted: loading and saving force this to true
+    /// and rule matching ignores it.
     #[serde(default = "d_true")]
     pub enabled: bool,
     #[serde(default = "d_keep")]
@@ -131,7 +134,12 @@ pub fn load_rules() -> (Vec<Rule>, Option<String>) {
     let mut rules = Vec::new();
     for item in arr {
         match serde_json::from_value::<Rule>(item.clone()) {
-            Ok(r) => rules.push(r),
+            // Rules are always active once saved; legacy "enabled": false entries
+            // from older versions are re-enabled on load.
+            Ok(mut r) => {
+                r.enabled = true;
+                rules.push(r);
+            }
             Err(e) => return (Vec::new(), Some((if crate::i18n::en() { format!("Rule field error: {e}") } else { format!("规则字段错误：{e}") }))),
         }
     }
@@ -196,7 +204,14 @@ pub fn save_rules(rules: &[Rule]) -> Result<(), String> {
             return Err(if crate::i18n::en() { format!("Duplicate rule for the same target and timing: {}", r.target) } else { format!("同一目标和时机有重复规则：{}", r.target) });
         }
     }
-    let rows: Vec<Value> = rules.iter().map(|r| serde_json::to_value(r).unwrap_or(Value::Null)).collect();
+    let rows: Vec<Value> = rules
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            r.enabled = true;
+            serde_json::to_value(&r).unwrap_or(Value::Null)
+        })
+        .collect();
     store::write_json(&store::rules_path(), &json!({"version": 1, "rules": rows}))
 }
 
@@ -255,9 +270,6 @@ pub fn rule_matches_target(rule: &Rule, name: &str, path: &str) -> bool {
 pub fn choose_rule(rules: &[Rule], pid: u32, name: &str, path: &str, foreground: u32) -> Option<usize> {
     let mut best: Option<(usize, (u8, u8, u8))> = None;
     for (i, r) in rules.iter().enumerate() {
-        if !r.enabled {
-            continue;
-        }
         let scope_ok = if r.scope == "always" {
             true
         } else if foreground == 0 {
@@ -1561,5 +1573,33 @@ mod gb_bg_tests {
             assert_eq!(gb.active_game.as_deref(), Some("TestGame.exe"));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rule_always_on_tests {
+    use super::*;
+
+    #[test]
+    fn saved_rules_are_always_active_even_with_legacy_disabled_flag() {
+        // Old rules.json entries may carry "enabled": false; they must still parse
+        // (field kept for compatibility) and must still match processes.
+        let legacy: Rule = serde_json::from_value(json!({
+            "target": "LegacyGame.exe",
+            "scope": "always",
+            "priority": "high",
+            "enabled": false
+        }))
+        .unwrap();
+        assert!(!legacy.enabled, "deserialization keeps the legacy value");
+        assert_eq!(choose_rule(&[legacy], 100, "LegacyGame.exe", r"C:\Games\LegacyGame.exe", 100), Some(0));
+
+        // Normalize path used by load_rules: forcing enabled=true keeps files compatible.
+        let mut fresh = Rule::new_default();
+        fresh.target = "game.exe".into();
+        fresh.priority = "high".into();
+        let mut loaded: Rule = serde_json::from_value(serde_json::to_value(&fresh).unwrap()).unwrap();
+        loaded.enabled = true;
+        assert_eq!(choose_rule(&[loaded], 200, "GAME.EXE", r"C:\X\game.exe", 200), Some(0));
     }
 }

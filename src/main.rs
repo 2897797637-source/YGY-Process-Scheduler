@@ -220,13 +220,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let boot_settings = store::Settings::load(store::settings_path());
     crate::i18n::apply_pref(&boot_settings.str_of("language", "system"));
+    // "--resume-rules" is kept as a recognized GUI flag for login-startup entries
+    // created by older versions; scheduling is always active now, so it needs no handling.
     let gui_flags = ["--resume-rules", "--tray", "--minimized"];
     if args.len() > 1 && !gui_flags.contains(&args[1].as_str()) {
         let code = cli(&args[1..]);
         std::process::exit(code);
-    }
-    if args.iter().skip(1).any(|a| a == "--resume-rules") {
-        std::env::set_var("YGY_RESUME_RULES", "1");
     }
     if tray::wake_existing() {
         return;

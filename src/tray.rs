@@ -448,14 +448,13 @@ unsafe fn show_menu(hwnd: Hwnd) {
     AppendMenuW(menu, MF_POPUP, sub as usize, plans_cap.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
 
-    let open = wide(&crate::i18n::tr("打开主窗口").replace('&', "&&"));
-    let toggle = wide(&crate::i18n::tr("启动 / 暂停调度").replace('&', "&&"));
-    let quit = wide(&crate::i18n::tr("退出并恢复").replace('&', "&&"));
-    AppendMenuW(menu, MF_STRING, 1, open.as_ptr());
-    AppendMenuW(menu, MF_STRING, 2, toggle.as_ptr());
+    let actions = footer_actions();
+    let open = wide(&crate::i18n::tr(actions[0].1).replace('&', "&&"));
+    let quit = wide(&crate::i18n::tr(actions[1].1).replace('&', "&&"));
+    AppendMenuW(menu, MF_STRING, actions[0].0 as usize, open.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(menu, MF_STRING, 3, quit.as_ptr());
-    SetMenuDefaultItem(menu, 1, 0);
+    AppendMenuW(menu, MF_STRING, actions[1].0 as usize, quit.as_ptr());
+    SetMenuDefaultItem(menu, actions[0].0 as u32, 0);
     let mut pt = Point::default();
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
@@ -463,9 +462,8 @@ unsafe fn show_menu(hwnd: Hwnd) {
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
     match cmd {
-        1 => show_window(),
-        2 => send_cmd(Cmd::ToggleRunning),
-        3 => send_cmd(Cmd::QuitAndRestore),
+        ID_OPEN => show_window(),
+        ID_QUIT => send_cmd(Cmd::QuitAndRestore),
         c if c >= base_id as i32 && (c as usize) < base_id as usize + plans.len() => {
             let idx = c as usize - base_id as usize;
             if let Some((guid, _, active)) = plans.get(idx) {
@@ -476,6 +474,16 @@ unsafe fn show_menu(hwnd: Hwnd) {
         }
         _ => {}
     }
+}
+
+/// Menu command ids. Scheduling is always active (rules stay enabled until deleted),
+/// so the former "start / pause scheduling" item is intentionally gone.
+const ID_OPEN: i32 = 1;
+const ID_QUIT: i32 = 3;
+
+/// Footer actions shown after the power-plan submenu, in order: (command id, zh label).
+fn footer_actions() -> [(i32, &'static str); 2] {
+    [(ID_OPEN, "打开主窗口"), (ID_QUIT, "退出并恢复")]
 }
 
 extern "system" fn wndproc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -> isize {
@@ -582,5 +590,16 @@ mod menu_tests {
         assert_eq!(plan_menu_label(&plans[1].1, true), "● YGY（Intel）");
         assert_eq!(plan_menu_label(&plans[0].1, false), "   平衡");
         assert_eq!(plans[2].0, "97e1cc2c-cf2c-4f17-b56b-0a537bd7d333");
+    }
+
+    #[test]
+    fn tray_footer_has_no_scheduling_toggle() {
+        let actions = footer_actions();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0], (ID_OPEN, "打开主窗口"));
+        assert_eq!(actions[1], (ID_QUIT, "退出并恢复"));
+        assert!(actions.iter().all(|(_, label)| !label.contains("调度") && !label.contains("暂停")));
+        // ids used by the menu handler are unique and never collide with the plan range
+        assert!(actions.iter().all(|(id, _)| *id < 1000));
     }
 }

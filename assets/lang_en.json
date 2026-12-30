@@ -812,5 +812,7 @@
   "关闭主窗口后程序继续在托盘运行；可从托盘图标重新打开主窗口、启动或暂停调度、退出并恢复。": "When the main window is closed, YGY keeps running in the tray. Use the tray icon to reopen the window, start or pause scheduling, or quit and restore.",
   "平衡": "Balanced",
   "高性能": "High performance",
-  "YGY Process Scheduler 2.0.7 — 原生 Rust 单进程版": "YGY Process Scheduler 2.0.7 — native single-process Rust build"
+  "YGY Process Scheduler 2.0.7 — 原生 Rust 单进程版": "YGY Process Scheduler 2.0.7 — native single-process Rust build",
+  "关闭主窗口后程序继续在托盘运行；可从托盘图标重新打开主窗口、切换电源计划、退出并恢复。": "When the main window is closed, YGY keeps running in the tray. Use the tray icon to reopen the window, switch power plans, or quit and restore.",
+  "• 保存规则后即永久生效，直到删除；删除规则、退出程序或规则不再匹配时，YGY 会把仍保持 YGY 写入值的字段恢复为原值。": "• A saved rule stays active until it is deleted; when a rule is deleted, the app exits, or a rule no longer matches, YGY restores fields that still hold the values it wrote."
 }
