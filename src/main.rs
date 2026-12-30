@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![recursion_limit = "512"]
-//! YGY Process Scheduler 2.0.6 — native Rust rewrite.
+//! YGY Process Scheduler 2.0.7 — native Rust rewrite.
 //! One executable, one process: Win32 process/power/registry APIs + egui (glow) UI.
 
 mod engine;
@@ -35,7 +35,7 @@ fn cli(args: &[String]) -> i32 {
             0
         }
         "--help" | "-h" => {
-            out(crate::i18n::tr("YGY Process Scheduler 2.0.6 — 原生 Rust 单进程版"));
+            out(crate::i18n::tr("YGY Process Scheduler 2.0.7 — 原生 Rust 单进程版"));
             out(crate::i18n::tr("用法："));
             out(crate::i18n::tr("  ygy                         启动图形界面"));
             out(crate::i18n::tr("  ygy --version               显示版本"));
@@ -234,7 +234,7 @@ fn main() {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1360.0, 860.0])
         .with_min_inner_size([1080.0, 700.0])
-        .with_title("YGY Process Scheduler 2.0.6");
+        .with_title("YGY Process Scheduler 2.0.7");
     if start_hidden {
         viewport = viewport.with_visible(false);
     }

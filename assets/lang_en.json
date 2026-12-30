@@ -806,11 +806,11 @@
   "界面语言": "Interface language",
   "简体中文": "Simplified Chinese",
   "默认跟随 Windows 显示语言；切换后界面立即更新。": "Follows the Windows display language by default; switching takes effect immediately.",
-  "YGY Process Scheduler 2.0.6 — 原生 Rust 单进程版": "YGY Process Scheduler 2.0.6 — native single-process Rust build",
   "游戏检测": "Game detection",
   "路径特征/可执行文件特征/排除与手动列表": "path signatures / executable signatures / exclusion & manual lists",
   "检测方式：平台目录（Steam / Epic / Xbox / GOG / EA / Ubisoft / Battle.net / Riot / WeGame 等）、平台安装记录、可执行文件特征（如 -Win64-Shipping）与引擎标记（Unity / Unreal / Godot / GameMaker）；手动游戏与排除列表优先。": "Detection: platform folders (Steam / Epic / Xbox / GOG / EA / Ubisoft / Battle.net / Riot / WeGame, etc.), installed-game records, executable signatures (e.g. -Win64-Shipping) and engine markers (Unity / Unreal / Godot / GameMaker); manual and exclusion lists take priority.",
   "关闭主窗口后程序继续在托盘运行；可从托盘图标重新打开主窗口、启动或暂停调度、退出并恢复。": "When the main window is closed, YGY keeps running in the tray. Use the tray icon to reopen the window, start or pause scheduling, or quit and restore.",
   "平衡": "Balanced",
-  "高性能": "High performance"
+  "高性能": "High performance",
+  "YGY Process Scheduler 2.0.7 — 原生 Rust 单进程版": "YGY Process Scheduler 2.0.7 — native single-process Rust build"
 }

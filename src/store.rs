@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "2.0.6";
+pub const APP_VERSION: &str = "2.0.7";
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 

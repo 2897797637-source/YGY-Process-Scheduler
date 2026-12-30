@@ -46,6 +46,43 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
 
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Spring-like overshoot easing (Animate UI / Motion style).
+fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    1.0 + C3 * (t - 1.0).powi(3) + C1 * (t - 1.0).powi(2)
+}
+
+/// Low-speed ambient glows painted inside the central panel (under the content);
+/// kept very subtle so text stays crisp.
+fn paint_glows(ui: &Ui) {
+    let screen = ui.max_rect();
+    let painter = ui.painter_at(screen);
+    let t = ui.ctx().input(|i| i.time) as f32;
+    let glows = [
+        (0.14 + 0.05 * (t * 0.060).sin(), 0.16 + 0.05 * (t * 0.045).cos(), 360.0, Color32::from_rgb(0x24, 0x44, 0x6a), 3.0),
+        (0.86 + 0.05 * (t * 0.050).cos(), 0.82 + 0.04 * (t * 0.070).sin(), 380.0, Color32::from_rgb(0x2e, 0x36, 0x66), 2.5),
+    ];
+    for (fx, fy, radius, col, peak) in glows {
+        let center = pos2(screen.left() + screen.width() * fx, screen.top() + screen.height() * fy);
+        let steps = 12;
+        for i in 0..steps {
+            let f = i as f32 / (steps - 1) as f32;
+            let rr = radius * (0.18 + 0.82 * f);
+            let alpha = (peak * (1.0 - f).powf(1.7)) as u8;
+            if alpha > 0 {
+                painter.circle_filled(center, rr, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha));
+            }
+        }
+    }
+}
+
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let candidates = [
@@ -78,15 +115,19 @@ fn load_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<(Textur
 fn toggle_switch(ui: &mut Ui, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 26.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.10);
-        let bg = lerp_color(Color32::from_rgb(0x26, 0x26, 0x2a), Color32::from_rgb(0x8a, 0x8a, 0x8f), t);
+        let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.22);
+        let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.14);
+        let base = lerp_color(Color32::from_rgb(0x26, 0x26, 0x2a), Color32::from_rgb(0x8a, 0x8a, 0x8f), ease_out_cubic(t));
+        let bg = lerp_color(base, Color32::from_rgb(0x9e, 0x9e, 0xa6), hover * 0.55);
         let painter = ui.painter();
         painter.rect_filled(rect, Rounding::same(13.0), bg);
         if t < 0.5 {
-            painter.rect_stroke(rect.shrink(0.7), Rounding::same(12.3), Stroke::new(1.0, Color32::from_rgb(0x6a, 0x6a, 0x70)));
+            painter.rect_stroke(rect.shrink(0.7), Rounding::same(12.3), Stroke::new(1.0, lerp_color(Color32::from_rgb(0x6a, 0x6a, 0x70), Color32::from_rgb(0x8a, 0x8a, 0x92), hover)));
         }
-        let cx = rect.left() + 13.0 + t * (rect.width() - 26.0);
-        painter.circle_filled(pos2(cx, rect.center().y), 10.0, Color32::from_rgb(0xf4, 0xf4, 0xf6));
+        // Thumb overshoots a little and settles back, like a spring.
+        let e = ease_out_back(t);
+        let cx = (rect.left() + 13.0 + e * (rect.width() - 26.0)).clamp(rect.left() + 13.0, rect.right() - 13.0);
+        painter.circle_filled(pos2(cx, rect.center().y), 10.0 + 0.5 * hover, Color32::from_rgb(0xf4, 0xf4, 0xf6));
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -95,9 +136,9 @@ fn toggle_switch(ui: &mut Ui, on: bool) -> egui::Response {
 }
 
 /// Flat single-colour grey capsule thumb (no inner core, no gloss).
-fn paint_thumb(painter: &egui::Painter, rect: Rect) {
+fn paint_thumb(painter: &egui::Painter, rect: Rect, color: Color32) {
     let r = (rect.width() / 2.0).min(6.0);
-    painter.rect_filled(rect, Rounding::same(r), THUMB);
+    painter.rect_filled(rect, Rounding::same(r), color);
 }
 
 /// Vertical scroll area with the custom blue capsule track and flat grey capsule thumb.
@@ -133,11 +174,20 @@ fn capsule_scroll(ui: &mut Ui, id: &'static str, offset: &mut f32, add: impl FnO
     let frac = if max_off > 0.5 { (*offset / max_off).clamp(0.0, 1.0) } else { 0.0 };
     let top = bar_rect.top() + 2.0 + (span - thumb_h) * frac;
     let thumb_rect = Rect::from_min_size(pos2(bar_rect.left() + 2.0, top), vec2(bar_rect.width() - 4.0, thumb_h));
-    paint_thumb(&painter, thumb_rect);
-
-    if max_off > 0.5 {
+    let resp = if max_off > 0.5 {
         let hit = Rect::from_min_max(pos2(full.right() - bar_w - 3.0, bar_rect.top() - 2.0), pos2(full.right(), bar_rect.bottom() + 2.0));
-        let resp = ui.interact(hit, ui.id().with((id, "capsule-bar")), Sense::click_and_drag());
+        Some(ui.interact(hit, ui.id().with((id, "capsule-bar")), Sense::click_and_drag()))
+    } else {
+        None
+    };
+    let thumb_color = match &resp {
+        Some(r) if r.dragged() => Color32::from_rgb(0xd4, 0xd4, 0xda),
+        Some(r) if r.hovered() => Color32::from_rgb(0xbc, 0xbc, 0xc3),
+        _ => THUMB,
+    };
+    paint_thumb(&painter, thumb_rect, thumb_color);
+
+    if let Some(resp) = resp {
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -153,7 +203,12 @@ fn capsule_scroll(ui: &mut Ui, id: &'static str, offset: &mut f32, add: impl FnO
 }
 
 fn card() -> Frame {
-    Frame::none().fill(CARD).rounding(Rounding::same(10.0)).stroke(Stroke::new(1.0, CARD_LINE)).inner_margin(Margin::symmetric(16.0, 12.0))
+    Frame::none()
+        .fill(Color32::from_rgb(0x25, 0x26, 0x2c))
+        .rounding(Rounding::same(12.0))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(0x41, 0x43, 0x4d)))
+        .inner_margin(Margin::symmetric(16.0, 12.0))
+        .shadow(egui::epaint::Shadow { offset: vec2(0.0, 5.0), blur: 16.0, spread: 0.0, color: Color32::from_rgba_unmultiplied(0, 0, 0, 70) })
 }
 
 fn small_button(text: impl AsRef<str>) -> egui::Button<'static> {
@@ -275,6 +330,8 @@ pub struct App {
     show_tray_icon: bool,
     lang_pref: String,
     tray_sig: String,
+    page_t0: f64,
+    last_page: usize,
     hide_after: u8,
     confirm: Option<Confirm>,
 }
@@ -400,6 +457,8 @@ impl App {
             show_tray_icon: true,
             lang_pref: "system".to_string(),
             tray_sig: String::new(),
+            page_t0: 0.0,
+            last_page: 0,
             hide_after: if std::env::args().skip(1).any(|a| a == "--tray" || a == "--minimized") { 2 } else { 0 },
             confirm: None,
         }
@@ -649,7 +708,11 @@ impl App {
                                     }
                                 }
                             }
-                            ui.label(RichText::new(crate::i18n::tr("保存为“始终”规则，作用于同名进程。")).size(11.0).color(MUTED));
+                            let side_w = ui.available_width().min(214.0);
+                            ui.scope(|ui| {
+                                ui.set_max_width(side_w);
+                                ui.add(egui::Label::new(RichText::new(crate::i18n::tr("保存为“始终”规则，作用于同名进程。")).size(11.0).color(MUTED)).wrap());
+                            });
                         });
                         if !self.rule_error.is_empty() {
                             ui.label(RichText::new(&self.rule_error).size(11.5).color(WARN));
@@ -1401,14 +1464,22 @@ impl App {
         let editable = snap.processes.iter().filter(|p| p.editable).count();
         let scroll = &mut self.scroll_diag;
         capsule_scroll(ui, "diag-scroll", scroll, |ui| {
+            let ctx = ui.ctx().clone();
+            let roll = |key: &'static str, v: f32| ctx.animate_value_with_time(egui::Id::new(("diag-roll", key)), v, 0.35);
+            let cpu_txt = match snap.cpu_total { Some(v) => format!("{:.1}%", roll("cpu", v)), None => "—".to_string() };
+            let mem_txt = match snap.mem_percent { Some(v) => format!("{:.1}%", roll("mem", v)), None => "—".to_string() };
+            let used_txt = format!("{:.0} / {:.0} MB", roll("used", snap.mem_used_mb as f32), snap.mem_total_mb);
+            let procs_txt = format!("{:.0}", roll("procs", snap.processes.len() as f32));
+            let edit_txt = format!("{:.0}", roll("edit", editable as f32));
+            let thr_txt = format!("{:.0}", roll("thr", threads as f32));
             ui.horizontal_wrapped(|ui| {
                 for (caption, value) in [
-                    (crate::i18n::tr("CPU 总负载"), fmt_opt(snap.cpu_total, "%", 1)),
-                    (crate::i18n::tr("内存占用"), fmt_opt(snap.mem_percent, "%", 1)),
-                    (crate::i18n::tr("内存用量"), format!("{:.0} / {:.0} MB", snap.mem_used_mb, snap.mem_total_mb)),
-                    (crate::i18n::tr("进程数"), snap.processes.len().to_string()),
-                    (crate::i18n::tr("可调整进程"), editable.to_string()),
-                    (crate::i18n::tr("线程数"), threads.to_string()),
+                    (crate::i18n::tr("CPU 总负载"), cpu_txt),
+                    (crate::i18n::tr("内存占用"), mem_txt),
+                    (crate::i18n::tr("内存用量"), used_txt),
+                    (crate::i18n::tr("进程数"), procs_txt),
+                    (crate::i18n::tr("可调整进程"), edit_txt),
+                    (crate::i18n::tr("线程数"), thr_txt),
                 ] {
                     Frame::none().fill(CARD).rounding(Rounding::same(10.0)).stroke(Stroke::new(1.0, CARD_LINE)).inner_margin(Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
                         ui.set_min_width(150.0);
@@ -2511,12 +2582,26 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             for (i, name) in page_names.iter().enumerate() {
                                 let active = self.page == i;
-                                let btn = egui::Button::new(RichText::new(name.as_str()).size(12.0).color(if active { Color32::from_rgb(0x11, 0x11, 0x12) } else { Color32::from_rgb(0xdd, 0xdd, 0xe2) }))
-                                    .fill(if active { Color32::from_rgb(0xf1, 0xf1, 0xf2) } else { Color32::TRANSPARENT })
-                                    .rounding(Rounding::same(14.0))
-                                    .stroke(Stroke::NONE)
-                                    .min_size(vec2(0.0, 28.0));
-                                if ui.add(btn).clicked() && !active {
+                                let galley = ui.painter().layout_no_wrap(name.clone(), FontId::proportional(12.0), Color32::WHITE);
+                                let w = galley.size().x + 24.0;
+                                let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+                                let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && !active, 0.14);
+                                let bg = if active {
+                                    Color32::from_rgb(0xf1, 0xf1, 0xf2)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(0x2e, 0x2e, 0x36, (hover * 235.0) as u8)
+                                };
+                                ui.painter().rect_filled(rect, Rounding::same(14.0), bg);
+                                let color = if active {
+                                    Color32::from_rgb(0x11, 0x11, 0x12)
+                                } else {
+                                    lerp_color(Color32::from_rgb(0xdd, 0xdd, 0xe2), Color32::WHITE, hover)
+                                };
+                                ui.painter().text(rect.center(), Align2::CENTER_CENTER, name.as_str(), FontId::proportional(12.0), color);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() && !active {
                                     self.page = i;
                                 }
                             }
@@ -2667,19 +2752,35 @@ impl eframe::App for App {
         }
         let snap = self.snap.clone();
         let tx = self.tx.clone();
+        if self.last_page != self.page {
+            self.last_page = self.page;
+            self.page_t0 = now;
+        }
+        let anim = (((now - self.page_t0) / 0.26) as f32).clamp(0.0, 1.0);
+        let ease = ease_out_cubic(anim);
+        if anim < 1.0 {
+            ctx.request_repaint();
+        }
         self.top_bar(ctx, &snap);
         self.footer(ctx, &snap);
         let frame = Frame::none().fill(BG).inner_margin(Margin::symmetric(22.0, 14.0));
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| match self.page {
-            0 => self.page_processes(ui, &snap, &tx),
-            1 => self.page_masks(ui, &snap, &tx),
-            2 => self.page_rules(ui, &snap, &tx),
-            3 => self.page_power(ui, &snap, &tx),
-            4 => self.page_diag(ui, &snap, &tx),
-            5 => self.page_activity(ui, &snap, &tx),
-            6 => self.page_tweaks(ui, &snap, &tx),
-            7 => self.page_interrupts(ui, &snap, &tx),
-            _ => self.page_settings(ui, &snap, &tx),
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            paint_glows(ui);
+            ui.scope(|ui| {
+                ui.set_opacity(ease);
+                ui.add_space((1.0 - ease) * 10.0);
+                match self.page {
+                    0 => self.page_processes(ui, &snap, &tx),
+                    1 => self.page_masks(ui, &snap, &tx),
+                    2 => self.page_rules(ui, &snap, &tx),
+                    3 => self.page_power(ui, &snap, &tx),
+                    4 => self.page_diag(ui, &snap, &tx),
+                    5 => self.page_activity(ui, &snap, &tx),
+                    6 => self.page_tweaks(ui, &snap, &tx),
+                    7 => self.page_interrupts(ui, &snap, &tx),
+                    _ => self.page_settings(ui, &snap, &tx),
+                }
+            });
         });
         self.confirm_modal(ctx);
         ctx.request_repaint_after(Duration::from_millis(250));

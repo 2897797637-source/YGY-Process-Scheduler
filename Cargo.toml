@@ -1,8 +1,8 @@
 [package]
 name = "ygy-process-scheduler"
-version = "2.0.6"
+version = "2.0.7"
 edition = "2021"
-description = "YGY Process Scheduler 2.0.6 - native Rust rewrite (Win32 + egui)"
+description = "YGY Process Scheduler 2.0.7 - native Rust rewrite (Win32 + egui)"
 license = "MIT"
 
 [[bin]]
