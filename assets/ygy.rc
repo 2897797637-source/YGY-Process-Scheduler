@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "YGY Process Scheduler contributors"
             VALUE "FileDescription", "YGY Process Scheduler"
-            VALUE "FileVersion", "2.0.7"
+            VALUE "FileVersion", "2.10.0"
             VALUE "InternalName", "ygy"
             VALUE "LegalCopyright", "Copyright (c) 2026 YGY Process Scheduler contributors"
             VALUE "OriginalFilename", "ygy.exe"
             VALUE "ProductName", "YGY Process Scheduler"
-            VALUE "ProductVersion", "2.0.7"
+            VALUE "ProductVersion", "2.10.0"
         END
     END
     BLOCK "VarFileInfo"

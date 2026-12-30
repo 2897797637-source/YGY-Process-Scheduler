@@ -161,6 +161,12 @@ fn capsule_scroll(ui: &mut Ui, id: &'static str, offset: &mut f32, add: impl FnO
     let view_h = out.inner_rect.height().max(1.0);
     let max_off = (content_h - view_h).max(0.0);
     *offset = out.state.offset.y.clamp(0.0, max_off);
+    // Content fits: draw no scrollbar and create no hit area. (Previously a full-height
+    // thumb was painted even when there was nothing to scroll, which looked like a
+    // useless scrollbar on the rules page and other non-overflowing panels.)
+    if max_off <= 0.5 {
+        return;
+    }
 
     // The capsule only spans the content itself (never the empty space below it),
     // so it can never overlap whatever sits underneath the scroll area.
@@ -170,16 +176,12 @@ fn capsule_scroll(ui: &mut Ui, id: &'static str, offset: &mut f32, add: impl FnO
     // Track blends into the page background: only the grey capsule thumb is drawn.
     let span = (bar_rect.height() - 4.0).max(1.0);
     let min_thumb = 40.0_f32.min(span);
-    let thumb_h = if max_off > 0.5 { (span * (view_h / content_h.max(1.0))).clamp(min_thumb, span) } else { span };
-    let frac = if max_off > 0.5 { (*offset / max_off).clamp(0.0, 1.0) } else { 0.0 };
+    let thumb_h = (span * (view_h / content_h.max(1.0))).clamp(min_thumb, span);
+    let frac = (*offset / max_off).clamp(0.0, 1.0);
     let top = bar_rect.top() + 2.0 + (span - thumb_h) * frac;
     let thumb_rect = Rect::from_min_size(pos2(bar_rect.left() + 2.0, top), vec2(bar_rect.width() - 4.0, thumb_h));
-    let resp = if max_off > 0.5 {
-        let hit = Rect::from_min_max(pos2(full.right() - bar_w - 3.0, bar_rect.top() - 2.0), pos2(full.right(), bar_rect.bottom() + 2.0));
-        Some(ui.interact(hit, ui.id().with((id, "capsule-bar")), Sense::click_and_drag()))
-    } else {
-        None
-    };
+    let hit = Rect::from_min_max(pos2(full.right() - bar_w - 3.0, bar_rect.top() - 2.0), pos2(full.right(), bar_rect.bottom() + 2.0));
+    let resp = Some(ui.interact(hit, ui.id().with((id, "capsule-bar")), Sense::click_and_drag()));
     let thumb_color = match &resp {
         Some(r) if r.dragged() => Color32::from_rgb(0xd4, 0xd4, 0xda),
         Some(r) if r.hovered() => Color32::from_rgb(0xbc, 0xbc, 0xc3),
@@ -1749,6 +1751,14 @@ impl App {
                 }
             });
         };
+        // The whole tweaks page lives in one big-window scroll area: the mouse wheel
+        // scrolls the page itself and every tweak card is listed downward in full
+        // (no cramped inner mini-scroll box).
+        let mut off = self.scroll_tweaks;
+        let mut local_confirm: Option<Confirm> = None;
+        let mut local_cmd: Option<Cmd> = None;
+        let pending_ids = &snap.pending_tweak_ids;
+        capsule_scroll(ui, "tweaks-page-scroll", &mut off, |ui| {
         ui.horizontal(|ui| {
             sleep_card(ui);
             graphics_card(ui);
@@ -1861,43 +1871,37 @@ impl App {
             }
         });
         ui.add_space(4.0);
-        let tx3 = tx.clone();
-        let mut off = self.scroll_tweaks;
-        let mut local_confirm: Option<Confirm> = None;
-        let mut local_cmd: Option<Cmd> = None;
-        let pending_ids = &snap.pending_tweak_ids;
-        capsule_scroll(ui, "tweaks-scroll", &mut off, |ui| {
-            if snap.tweaks.is_empty() {
-                ui.add_space(20.0);
-                let msg = if snap.tweaks_loading { crate::i18n::tr("正在读取系统微调状态…") } else { crate::i18n::tr("暂无系统微调数据，点击“刷新状态”重试。") };
-                ui.label(RichText::new(msg).size(13.0).color(MUTED));
-            }
-            for t in &snap.tweaks {
-                let pending_id = pending_ids.iter().find(|(n, _)| n == &t.name).map(|(_, id)| id.clone());
-                match tweak_card(ui, t, pending_id.as_deref()) {
-                    Some(TweakAction::Toggle(enabled)) => {
-                        let risky = ["Hags", "CoreParking", "CStates", "GpuMsiMode", "EthernetPowerSaving", "InterruptModeration", "SysMain"].contains(&t.name.as_str());
-                        if risky {
-                            local_confirm = Some(Confirm::Tweak { name: t.name.clone(), label: t.label.clone(), enabled });
-                        } else {
-                            local_cmd = Some(Cmd::SetTweak { name: t.name.clone(), enabled });
-                        }
+        if snap.tweaks.is_empty() {
+            ui.add_space(20.0);
+            let msg = if snap.tweaks_loading { crate::i18n::tr("正在读取系统微调状态…") } else { crate::i18n::tr("暂无系统微调数据，点击“刷新状态”重试。") };
+            ui.label(RichText::new(msg).size(13.0).color(MUTED));
+        }
+        for t in &snap.tweaks {
+            let pending_id = pending_ids.iter().find(|(n, _)| n == &t.name).map(|(_, id)| id.clone());
+            match tweak_card(ui, t, pending_id.as_deref()) {
+                Some(TweakAction::Toggle(enabled)) => {
+                    let risky = ["Hags", "CoreParking", "CStates", "GpuMsiMode", "EthernetPowerSaving", "InterruptModeration", "SysMain"].contains(&t.name.as_str());
+                    if risky {
+                        local_confirm = Some(Confirm::Tweak { name: t.name.clone(), label: t.label.clone(), enabled });
+                    } else {
+                        local_cmd = Some(Cmd::SetTweak { name: t.name.clone(), enabled });
                     }
-                    Some(TweakAction::Open) => {
-                        local_cmd = Some(Cmd::OpenTweakSettings(t.name.clone()));
-                    }
-                    Some(TweakAction::Restore(id)) => {
-                        local_cmd = Some(Cmd::RestoreTweaks(Some(id)));
-                    }
-                    None => {}
                 }
-                ui.add_space(6.0);
+                Some(TweakAction::Open) => {
+                    local_cmd = Some(Cmd::OpenTweakSettings(t.name.clone()));
+                }
+                Some(TweakAction::Restore(id)) => {
+                    local_cmd = Some(Cmd::RestoreTweaks(Some(id)));
+                }
+                None => {}
             }
-            ui.add_space(2.0);
-            ui.label(RichText::new(crate::i18n::tr("所有写入先备份；内存完整性与后台录制只读并打开 Windows 设置页。HAGS/GPU 更改可能需要重启。")).size(11.5).color(MUTED));
+            ui.add_space(6.0);
+        }
+        ui.add_space(2.0);
+        ui.label(RichText::new(crate::i18n::tr("所有写入先备份；内存完整性与后台录制只读并打开 Windows 设置页。HAGS/GPU 更改可能需要重启。")).size(11.5).color(MUTED));
+        ui.add_space(4.0);
         });
         self.scroll_tweaks = off;
-        let _ = &tx3;
         if let Some(cmd) = local_cmd {
             let _ = tx.send(cmd);
         }
