@@ -1051,6 +1051,7 @@ pub struct GameBoost {
     pub auto_suppressed: bool,
     decision: Decision,
     pub adjustments: usize,
+    tracked: Option<(u32, u64, String)>,
 }
 
 impl GameBoost {
@@ -1062,6 +1063,7 @@ impl GameBoost {
             auto_suppressed: false,
             decision: Decision { kind: "Unavailable".into(), game: None, background: Vec::new(), reason: crate::i18n::tr("Game Boost 已关闭").into(), partitioned: false },
             adjustments: 0,
+            tracked: None,
         }
     }
 
@@ -1150,6 +1152,7 @@ impl GameBoost {
         self.active_pid = None;
         self.active_game = None;
         self.adjustments = 0;
+        self.tracked = None;
     }
 
     pub fn tick(
@@ -1167,9 +1170,10 @@ impl GameBoost {
         let excluded = settings.list_of("gameBoostExcludedGames");
         let fg_row = rows.iter().find(|r| r.pid == foreground && r.editable);
         let fg_is_game = fg_row.map(|r| is_game(&r.name, &r.path, &manual, &excluded)).unwrap_or(false);
+        let fg_game = if fg_is_game { fg_row } else { None };
         // A game listed under "manual games" counts as the active game as long as it is running,
         // even while the user has alt-tabbed to YGY to look at the panel.
-        let manual_row = if fg_is_game {
+        let manual_row = if fg_game.is_some() {
             None
         } else {
             rows.iter().find(|r| {
@@ -1178,7 +1182,22 @@ impl GameBoost {
                     && !matches_entries(&excluded, &normalize_exe(&r.name), &r.path)
             })
         };
-        let fg_row = if fg_is_game { fg_row } else { manual_row };
+        // An auto-detected game stays active while its process is still alive, so switching to
+        // the YGY window (or any other app) to inspect the panel does not end the game session.
+        let tracked = self.tracked.clone();
+        let tracked_row = if fg_game.is_some() || manual_row.is_some() {
+            None
+        } else {
+            tracked.and_then(|(pid, birth, _)| {
+                rows.iter().find(|r| {
+                    r.pid == pid
+                        && r.birth == birth
+                        && r.editable
+                        && !matches_entries(&excluded, &normalize_exe(&r.name), &r.path)
+                })
+            })
+        };
+        let fg_row = fg_game.or(manual_row).or(tracked_row);
         let fg_is_game = fg_row.is_some();
 
         if !enabled {
@@ -1214,7 +1233,7 @@ impl GameBoost {
         if !fg_is_game {
             self.decision = decision;
             if self.active_game.is_some() {
-                self.restore(crate::i18n::tr("游戏已退出或不再在前台"), log);
+                self.restore(crate::i18n::tr("游戏已退出"), log);
             }
             return;
         }
@@ -1225,7 +1244,10 @@ impl GameBoost {
             }
         }
         if self.active_game.is_none() {
-            log(&if crate::i18n::en() { format!("Game Boost: foreground game recognized: {}", row.name) } else { format!("Game Boost：识别到前台游戏 {}", row.name) }, "info");
+            log(&if crate::i18n::en() { format!("Game Boost: game recognized: {}", row.name) } else { format!("Game Boost：识别到游戏 {}", row.name) }, "info");
+        }
+        if self.tracked.as_ref().map(|(pid, birth, _)| *pid != row.pid || *birth != row.birth).unwrap_or(true) {
+            self.tracked = Some((row.pid, row.birth, row.name.clone()));
         }
         self.active_pid = Some(row.pid);
         self.active_game = Some(row.name.clone());
@@ -1499,4 +1521,45 @@ pub fn import_embedded_plan(key: &str) -> Result<Option<String>, String> {
         let _ = rename_plan(g, meta.name, meta.description);
     }
     Ok(guid)
+}
+
+#[cfg(test)]
+mod gb_bg_tests {
+    use super::*;
+
+    fn row(pid: u32, name: &str, path: &str, birth: u64) -> ProcRow {
+        ProcRow { pid, name: name.into(), path: path.into(), birth, cpu: 0.0, memory_mb: 0.0, private_mb: 0.0, priority: 8, efficiency: 0, threads: 1, editable: true }
+    }
+
+    #[test]
+    fn auto_detected_game_stays_active_in_background_and_restores_on_exit() {
+        let dir = std::env::temp_dir().join(format!("ygy-gb-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("settings.json");
+        std::fs::write(&p, r#"{"language":"zh","gameBoostEnabled":true,"gameBoostAutoEnable":true,"gameBoostMode":"Automatic","gameBoostBackgroundSuppression":false,"gameBoostAboveNormalPriority":false,"gameBoostManualGames":[],"gameBoostExcludedGames":[]}"#).unwrap();
+        let mut settings = Settings::load(p);
+        let mut gb = GameBoost::new();
+        let game = row(424242, "TestGame.exe", r"C:/Games/TestGame/TestGame.exe", 777);
+        let other = row(424243, "ygy.exe", r"C:/Tools/ygy.exe", 778);
+        let cores: Vec<CpuCore> = Vec::new();
+        let logs: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        {
+            let mut log = |t: &str, _lvl: &str| { logs.borrow_mut().push(t.to_string()); };
+            // 1. game is in the foreground -> recognized
+            gb.tick(&[game.clone(), other.clone()], game.pid, &mut settings, &cores, "", &mut log);
+            assert_eq!(gb.active_game.as_deref(), Some("TestGame.exe"));
+            // 2. user alt-tabs to YGY (game still running in background) -> stays active
+            gb.tick(&[game.clone(), other.clone()], other.pid, &mut settings, &cores, "", &mut log);
+            assert_eq!(gb.active_game.as_deref(), Some("TestGame.exe"), "logs: {:?}", logs.borrow());
+            assert!(!logs.borrow().iter().any(|l| l.contains("已恢复游戏会话影响")), "logs: {:?}", logs.borrow());
+            // 3. game process exits -> session restored
+            gb.tick(&[other.clone()], other.pid, &mut settings, &cores, "", &mut log);
+            assert_eq!(gb.active_game, None);
+            assert!(logs.borrow().iter().any(|l| l.contains("游戏已退出") && l.contains("已恢复游戏会话影响")), "logs: {:?}", logs.borrow());
+            // 4. relaunch: game foreground again -> recognized again
+            gb.tick(&[game.clone(), other.clone()], game.pid, &mut settings, &cores, "", &mut log);
+            assert_eq!(gb.active_game.as_deref(), Some("TestGame.exe"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

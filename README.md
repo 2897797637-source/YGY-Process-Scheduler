@@ -1,6 +1,6 @@
 # YGY Process Scheduler 2.0.7 — Rust 原生版
 
-> **English:** A native Windows process scheduler, system tweaks, power plan and interrupt diagnostics tool written in Rust (Win32 API + egui). One EXE, no Python, no WebView2, no browser, no external runtime. 2.0.6 added system-tray residency (close to tray, single instance, tray menu), a bilingual Simplified Chinese / English UI (follows the Windows display language by default), and improved Game Boost game detection. 2.0.7 removes the Overview page (Processes is now the first page), fixes the rule editor overflowing off-screen (the rule target now sits in its own fixed-width box), restyles the capsule scrollbar (track blends into the background, thumb spans only the content), keeps manually listed games active while they run in the background, restores all session changes when the window is closed with tray disabled, and adds motion polish: glass cards with soft shadows, springy switches, animated nav pills, page fade-in, rolling diagnostics numbers, hover-reactive scrollbar thumbs and a slow ambient backdrop. MIT licensed — see [LICENSE](LICENSE).
+> **English:** A native Windows process scheduler, system tweaks, power plan and interrupt diagnostics tool written in Rust (Win32 API + egui). One EXE, no Python, no WebView2, no browser, no external runtime. 2.0.6 added system-tray residency (close to tray, single instance, tray menu), a bilingual Simplified Chinese / English UI (follows the Windows display language by default), and improved Game Boost game detection. 2.0.7 removes the Overview page (Processes is now the first page), fixes the rule editor overflowing off-screen (the rule target now sits in its own fixed-width box), restyles the capsule scrollbar (track blends into the background, thumb spans only the content), keeps detected and manually listed games active while they run in the background (switching to the YGY window no longer ends the game session), restores all session changes when the window is closed with tray disabled, and adds motion polish: glass cards with soft shadows, springy switches, animated nav pills, page fade-in, rolling diagnostics numbers, hover-reactive scrollbar thumbs and a slow ambient backdrop. MIT licensed — see [LICENSE](LICENSE).
 
 单进程、原生 EXE 的 Windows 进程调度 / 系统微调 / 电源 / 中断诊断工具，使用 Rust 2021 + Win32 API + egui 0.28（glow 渲染）。
 没有 Python、没有 WebView2、没有浏览器、没有托盘宿主 + 子进程；C 运行库静态链接（`+crt-static`），不需要安装 Visual C++ 运行库。
@@ -61,7 +61,7 @@ ygy.exe（唯一进程，约数 MB）
 
 ### Game Boost 自动开启
 
-`gameBoostAutoEnable` 默认开启：当 Game Boost 关闭且前台进程被识别为游戏时自动开启并写入设置、记录活动日志。手动游戏列表中的进程只要在运行（即使被切到后台）就视为活动游戏，手动游戏优先于自动识别。手动关闭 Game Boost 后，`auto_suppressed` 会阻止同一游戏把它立刻重新打开；重新开启或重新打开“检测到游戏自动开启”后恢复自动检测。
+`gameBoostAutoEnable` 默认开启：当 Game Boost 关闭且前台进程被识别为游戏时自动开启并写入设置、记录活动日志。手动游戏列表中的进程只要在运行（即使被切到后台）就视为活动游戏，手动游戏优先于自动识别。自动识别的游戏同样在进程存活期间保持活动：切到 YGY 窗口或其他程序查看面板不会结束游戏会话，只有游戏进程真正退出（或加入排除列表）才恢复会话影响。手动关闭 Game Boost 后，`auto_suppressed` 会阻止同一游戏把它立刻重新打开；重新开启或重新打开“检测到游戏自动开启”后恢复自动检测。
 
 2.0.7 的游戏识别顺序（先排除列表，再手动游戏列表，其余按下列特征判断）：
 
