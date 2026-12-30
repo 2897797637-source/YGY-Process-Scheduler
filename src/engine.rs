@@ -1,0 +1,1187 @@
+//! Rule matching, the persistent-rule scheduler engine, Game Boost and power plans.
+#![allow(dead_code)]
+
+use crate::store::{self, Mask, Settings};
+use crate::winapi::{self, CpuCore, FieldValue};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+
+pub const PRIORITIES: [(&str, i64); 5] = [("idle", 0x40), ("below", 0x4000), ("normal", 0x20), ("above", 0x8000), ("high", 0x80)];
+pub const SCOPES: [(&str, &str); 3] = [("always", "始终"), ("foreground", "前台"), ("background", "后台")];
+pub const CPU_KINDS: [(&str, &str); 7] = [
+    ("keep", "不改"),
+    ("windows", "Windows 默认"),
+    ("performance", "最高性能等级"),
+    ("efficiency", "最低性能等级"),
+    ("cache", "缓存域"),
+    ("logical", "逻辑 CPU"),
+    ("mask", "命名核心掩码"),
+];
+pub const MEMORY_PRIORITIES: [(&str, &str); 6] = [("keep", "不改"), ("very-low", "很低"), ("low", "低"), ("medium", "中等"), ("below", "低于正常"), ("normal", "正常")];
+pub const IO_PRIORITIES: [(&str, &str); 5] = [("keep", "不改"), ("very-low", "很低"), ("low", "低"), ("normal", "正常"), ("high", "高")];
+pub const EFFICIENCY_MODES: [(&str, &str); 4] = [("keep", "不改"), ("system", "系统管理"), ("on", "节能 (EcoQoS)"), ("off", "关闭节能")];
+pub const ASSIGNMENTS: [(&str, &str); 2] = [("sets", "CPU Sets（软）"), ("affinity", "亲和性掩码（硬）")];
+
+pub fn priority_value(key: &str) -> Option<i64> {
+    PRIORITIES.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+pub fn priority_key(value: i64) -> &'static str {
+    match value {
+        0x40 => "idle",
+        0x4000 => "below",
+        0x20 => "normal",
+        0x8000 => "above",
+        0x80 => "high",
+        _ => "keep",
+    }
+}
+pub fn priority_label(value: i64) -> &'static str {
+    match value {
+        0x40 => "空闲",
+        0x4000 => "低于正常",
+        0x20 => "正常",
+        0x8000 => "高于正常",
+        0x80 => "高",
+        _ => "其他",
+    }
+}
+
+fn d_scope() -> String {
+    "always".into()
+}
+fn d_keep() -> String {
+    "keep".into()
+}
+fn d_true() -> bool {
+    true
+}
+fn d_sets() -> String {
+    "sets".into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Rule {
+    pub target: String,
+    #[serde(default = "d_scope")]
+    pub scope: String,
+    #[serde(default = "d_keep")]
+    pub priority: String,
+    #[serde(default = "d_keep")]
+    pub cpu: String,
+    #[serde(default)]
+    pub selection: String,
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    #[serde(default = "d_keep")]
+    pub memory_priority: String,
+    #[serde(default = "d_keep")]
+    pub io_priority: String,
+    #[serde(default = "d_keep")]
+    pub efficiency: String,
+    #[serde(default = "d_sets")]
+    pub assignment: String,
+    #[serde(default)]
+    pub pattern: bool,
+    #[serde(default)]
+    pub prevent_sleep: bool,
+}
+
+impl Rule {
+    pub fn new_default() -> Rule {
+        Rule {
+            target: String::new(),
+            scope: "always".into(),
+            priority: "keep".into(),
+            cpu: "keep".into(),
+            selection: String::new(),
+            enabled: true,
+            memory_priority: "keep".into(),
+            io_priority: "keep".into(),
+            efficiency: "keep".into(),
+            assignment: "sets".into(),
+            pattern: false,
+            prevent_sleep: false,
+        }
+    }
+    pub fn has_action(&self) -> bool {
+        self.priority != "keep"
+            || self.cpu != "keep"
+            || self.memory_priority != "keep"
+            || self.io_priority != "keep"
+            || self.efficiency != "keep"
+            || self.prevent_sleep
+    }
+}
+
+pub fn load_rules() -> (Vec<Rule>, Option<String>) {
+    let Some(doc) = store::read_json(&store::rules_path()) else {
+        return (Vec::new(), None);
+    };
+    if doc.get("version").and_then(|v| v.as_i64()) != Some(1) {
+        return (Vec::new(), Some("配置格式错误或版本不受支持".to_string()));
+    }
+    let Some(arr) = doc.get("rules").and_then(|v| v.as_array()) else {
+        return (Vec::new(), Some("配置格式错误或版本不受支持".to_string()));
+    };
+    let mut rules = Vec::new();
+    for item in arr {
+        match serde_json::from_value::<Rule>(item.clone()) {
+            Ok(r) => rules.push(r),
+            Err(e) => return (Vec::new(), Some(format!("规则字段错误：{e}"))),
+        }
+    }
+    (rules, None)
+}
+
+pub fn validate_rule(r: &Rule) -> Result<(), String> {
+    let t = r.target.as_str();
+    if t.is_empty() || t != t.trim() || t.len() > 32767 {
+        return Err("请输入可执行文件名或完整路径".to_string());
+    }
+    if t.contains('"') || t.contains('\r') || t.contains('\n') || t.contains('\0') {
+        return Err("目标包含非法字符".to_string());
+    }
+    if r.pattern {
+        let low = t.to_lowercase();
+        if !(low.ends_with(".exe") || low.ends_with(".ex?") || low.ends_with(".e?e") || low.ends_with(".*")) {
+            return Err("路径模式必须以 .exe 或通配扩展结尾".to_string());
+        }
+    } else if !t.to_lowercase().ends_with(".exe") || t.contains('*') || t.contains('?') {
+        return Err("只接受精确的 .exe 文件名或路径，不接受通配符".to_string());
+    }
+    if !SCOPES.iter().any(|(k, _)| *k == r.scope) {
+        return Err("规则时机无效".to_string());
+    }
+    if r.priority != "keep" && priority_value(&r.priority).is_none() {
+        return Err("优先级无效".to_string());
+    }
+    if !CPU_KINDS.iter().any(|(k, _)| *k == r.cpu) {
+        return Err("CPU 策略无效".to_string());
+    }
+    if !MEMORY_PRIORITIES.iter().any(|(k, _)| *k == r.memory_priority) {
+        return Err("内存优先级无效".to_string());
+    }
+    if !IO_PRIORITIES.iter().any(|(k, _)| *k == r.io_priority) {
+        return Err("I/O 优先级无效".to_string());
+    }
+    if !EFFICIENCY_MODES.iter().any(|(k, _)| *k == r.efficiency) {
+        return Err("效率模式无效".to_string());
+    }
+    if !ASSIGNMENTS.iter().any(|(k, _)| *k == r.assignment) {
+        return Err("CPU 分配模式无效".to_string());
+    }
+    if r.cpu == "mask" && r.selection.trim().is_empty() {
+        return Err("请选择一个命名核心掩码".to_string());
+    }
+    if r.cpu == "logical" && r.selection.trim().is_empty() {
+        return Err("请填写逻辑 CPU，如 G0:0,G0:1".to_string());
+    }
+    if !r.has_action() {
+        return Err("规则至少应修改一项设置".to_string());
+    }
+    Ok(())
+}
+
+pub fn save_rules(rules: &[Rule]) -> Result<(), String> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for r in rules {
+        validate_rule(r)?;
+        let key = (target_key(&r.target), r.scope.clone());
+        if !seen.insert(key) {
+            return Err(format!("同一目标和时机有重复规则：{}", r.target));
+        }
+    }
+    let rows: Vec<Value> = rules.iter().map(|r| serde_json::to_value(r).unwrap_or(Value::Null)).collect();
+    store::write_json(&store::rules_path(), &json!({"version": 1, "rules": rows}))
+}
+
+pub fn target_key(target: &str) -> String {
+    target.replace('/', "\\").to_lowercase()
+}
+
+fn absolute_exe(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() > 3 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && path.to_lowercase().ends_with(".exe")
+}
+
+fn fnmatch(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            mark = ti;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub fn rule_matches_target(rule: &Rule, name: &str, path: &str) -> bool {
+    if rule.pattern {
+        let target = rule.target.replace('/', "\\").to_lowercase();
+        if target.contains('\\') {
+            fnmatch(&path.replace('/', "\\").to_lowercase(), &target)
+        } else {
+            fnmatch(&name.to_lowercase(), &target)
+        }
+    } else if absolute_exe(&rule.target) {
+        target_key(&rule.target) == target_key(path)
+    } else {
+        rule.target.to_lowercase() == name.to_lowercase()
+    }
+}
+
+/// Index of the best matching rule: exact beats pattern, full path beats file name, always beats scoped.
+pub fn choose_rule(rules: &[Rule], pid: u32, name: &str, path: &str, foreground: u32) -> Option<usize> {
+    let mut best: Option<(usize, (u8, u8, u8))> = None;
+    for (i, r) in rules.iter().enumerate() {
+        if !r.enabled {
+            continue;
+        }
+        let scope_ok = if r.scope == "always" {
+            true
+        } else if foreground == 0 {
+            false
+        } else if r.scope == "foreground" {
+            pid == foreground
+        } else {
+            pid != foreground
+        };
+        if !scope_ok || !rule_matches_target(r, name, path) {
+            continue;
+        }
+        let score = (
+            if r.pattern { 0 } else { 1 },
+            if absolute_exe(&r.target) { 1 } else { 0 },
+            if r.scope != "always" { 1 } else { 0 },
+        );
+        match &best {
+            Some((_, s)) if *s >= score => {}
+            _ => best = Some((i, score)),
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+// ---------------- values shared by engine and Game Boost ----------------
+
+#[derive(Clone, Debug)]
+pub enum Val {
+    Int(i64),
+    Ids(Vec<u32>),
+}
+
+impl Val {
+    pub fn to_field(&self) -> FieldValue {
+        match self {
+            Val::Int(v) => FieldValue::Int(*v),
+            Val::Ids(v) => FieldValue::Ids(v.clone()),
+        }
+    }
+    pub fn same(&self, f: &FieldValue) -> bool {
+        match (self, f) {
+            (Val::Int(a), FieldValue::Int(b)) => a == b,
+            (Val::Ids(a), FieldValue::Ids(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+pub fn val_from_field(f: &FieldValue) -> Val {
+    match f {
+        FieldValue::Int(v) => Val::Int(*v),
+        FieldValue::Ids(v) => Val::Ids(v.clone()),
+    }
+}
+
+pub fn field_label(field: &str) -> &'static str {
+    match field {
+        "priority" => "优先级",
+        "memory_priority" => "内存优先级",
+        "io_priority" => "I/O 优先级",
+        "efficiency" => "效率模式",
+        "cpu" => "CPU Sets",
+        "affinity" => "亲和性",
+        _ => "设置",
+    }
+}
+
+#[derive(Clone)]
+pub struct ProcRow {
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+    pub birth: u64,
+    pub cpu: f32,
+    pub memory_mb: f64,
+    pub private_mb: f64,
+    pub priority: i64,
+    pub efficiency: i64,
+    pub threads: u32,
+    pub editable: bool,
+}
+
+#[derive(Clone)]
+struct Record {
+    pid: u32,
+    birth: u64,
+    field: String,
+    original: Val,
+    applied: Val,
+    name: String,
+}
+
+// ---------------- CPU resolution ----------------
+
+pub enum CpuChoice {
+    Sets(Vec<u32>),
+    Affinity(i64),
+}
+
+pub fn resolve_cpu(cores: &[CpuCore], rule: &Rule, masks: &[Mask]) -> Option<CpuChoice> {
+    let kind = rule.cpu.as_str();
+    if kind == "keep" {
+        return None;
+    }
+    if kind == "windows" {
+        return Some(CpuChoice::Sets(Vec::new()));
+    }
+    let items: Vec<&CpuCore> = cores.iter().filter(|c| c.available()).collect();
+    if items.is_empty() {
+        return None;
+    }
+    let picked: Vec<&CpuCore> = match kind {
+        "performance" | "efficiency" => {
+            let levels: HashSet<u8> = items.iter().map(|c| c.efficiency).collect();
+            if levels.len() < 2 {
+                return None;
+            }
+            let level = if kind == "performance" {
+                *levels.iter().max().unwrap()
+            } else {
+                *levels.iter().min().unwrap()
+            };
+            items.iter().filter(|c| c.efficiency == level).cloned().collect()
+        }
+        "cache" => {
+            let want = rule.selection.trim().to_uppercase();
+            items.iter().filter(|c| c.cache_token() == want).cloned().collect()
+        }
+        "logical" | "mask" => {
+            let want: HashSet<String> = if kind == "logical" {
+                rule.selection.split(',').map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).collect()
+            } else {
+                match masks.iter().find(|m| m.name.eq_ignore_ascii_case(rule.selection.trim()) || m.id == rule.selection.trim()) {
+                    Some(m) if m.is_enabled => m.tokens.iter().map(|t| t.to_uppercase()).collect(),
+                    _ => return None,
+                }
+            };
+            if want.is_empty() {
+                return None;
+            }
+            items.iter().filter(|c| want.contains(&c.token())).cloned().collect()
+        }
+        _ => return None,
+    };
+    if picked.is_empty() {
+        return None;
+    }
+    let mut ids: Vec<u32> = picked.iter().map(|c| c.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if rule.assignment == "affinity" && ids.iter().all(|id| *id < 64) {
+        let mut mask: i64 = 0;
+        for id in &ids {
+            mask |= 1i64 << *id;
+        }
+        if mask > 0 {
+            return Some(CpuChoice::Affinity(mask));
+        }
+    }
+    Some(CpuChoice::Sets(ids))
+}
+
+pub fn resolve_tokens(cores: &[CpuCore], tokens: &[String]) -> Vec<u32> {
+    let mut ids: Vec<u32> = cores
+        .iter()
+        .filter(|c| c.available() && tokens.iter().any(|t| t.eq_ignore_ascii_case(&c.token())))
+        .map(|c| c.id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+// ---------------- scheduler engine ----------------
+
+pub struct Engine {
+    records: HashMap<(u32, u64, String), Record>,
+    logged: HashSet<(u32, u64, String)>,
+    pub matched: usize,
+    /// True while a running rule with `prevent_sleep` matches a live process.
+    pub sleep_keep: bool,
+}
+
+impl Engine {
+    pub fn new() -> Engine {
+        Engine { records: HashMap::new(), logged: HashSet::new(), matched: 0, sleep_keep: false }
+    }
+
+    pub fn tracked(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn tick(
+        &mut self,
+        rows: &[ProcRow],
+        foreground: u32,
+        rules: &[Rule],
+        cores: &[CpuCore],
+        masks: &[Mask],
+        running: bool,
+        log: &mut dyn FnMut(&str, &str),
+    ) {
+        if !running {
+            self.restore_all(log);
+            self.matched = 0;
+            self.sleep_keep = false;
+            self.logged.clear();
+            return;
+        }
+        self.sleep_keep = false;
+        let alive: HashSet<(u32, u64)> = rows.iter().map(|r| (r.pid, r.birth)).collect();
+        self.logged.retain(|(p, b, _)| alive.contains(&(*p, *b)));
+        let mut desired: HashMap<(u32, u64, String), (Val, String, String)> = HashMap::new();
+        self.matched = 0;
+        for row in rows.iter().filter(|r| r.editable) {
+            let Some(idx) = choose_rule(rules, row.pid, &row.name, &row.path, foreground) else {
+                continue;
+            };
+            let rule = &rules[idx];
+            self.matched += 1;
+            if rule.prevent_sleep {
+                self.sleep_keep = true;
+            }
+            let mut want: Vec<(String, Val)> = Vec::new();
+            if let Some(v) = priority_value(&rule.priority) {
+                want.push(("priority".into(), Val::Int(v)));
+            }
+            let mem = match rule.memory_priority.as_str() {
+                "very-low" => 1,
+                "low" => 2,
+                "medium" => 3,
+                "below" => 4,
+                "normal" => 5,
+                _ => 0,
+            };
+            if mem > 0 {
+                want.push(("memory_priority".into(), Val::Int(mem)));
+            }
+            let io = match rule.io_priority.as_str() {
+                "very-low" => Some(0),
+                "low" => Some(1),
+                "normal" => Some(2),
+                "high" => Some(3),
+                _ => None,
+            };
+            if let Some(v) = io {
+                want.push(("io_priority".into(), Val::Int(v)));
+            }
+            let eff = match rule.efficiency.as_str() {
+                "system" => Some(0),
+                "on" => Some(1),
+                "off" => Some(2),
+                _ => None,
+            };
+            if let Some(v) = eff {
+                want.push(("efficiency".into(), Val::Int(v)));
+            }
+            if let Some(choice) = resolve_cpu(cores, rule, masks) {
+                match choice {
+                    CpuChoice::Sets(ids) => want.push(("cpu".into(), Val::Ids(ids))),
+                    CpuChoice::Affinity(mask) => want.push(("affinity".into(), Val::Int(mask))),
+                }
+            }
+            for (field, val) in want {
+                let key = (row.pid, row.birth, field);
+                let fresh = !desired.contains_key(&key);
+                desired.insert(key, (val, row.name.clone(), rule.target.clone()));
+                let log_key = (row.pid, row.birth, rule.target.clone());
+                if fresh && self.logged.insert(log_key) {
+                    log(&format!("规则匹配：{} ← {}", row.name, rule.target), "info");
+                }
+            }
+        }
+
+        // apply / update wanted fields
+        let keys: Vec<(u32, u64, String)> = desired.keys().cloned().collect();
+        for key in keys {
+            let (wanted, name, _target) = desired.get(&key).cloned().unwrap();
+            let (pid, birth, ref field) = key;
+            let wanted_fv = wanted.to_field();
+            let existing = self.records.get(&key).cloned();
+            let current = match winapi::read_current(pid, birth, field) {
+                Ok(v) => v,
+                Err(_) => {
+                    self.records.remove(&key);
+                    continue;
+                }
+            };
+            match existing {
+                Some(rec) => {
+                    if rec.applied.same(&current) {
+                        if !rec.applied.same(&wanted_fv) {
+                            match winapi::replace_field(pid, birth, field, &current, &wanted_fv) {
+                                Ok(true) => {
+                                    if let Some(r) = self.records.get_mut(&key) {
+                                        r.applied = wanted;
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(e) => log(&format!("规则应用失败：{} {}：{}", name, field_label(field), e), "warning"),
+                            }
+                        }
+                    } else {
+                        // changed outside YGY: re-anchor original to the current value
+                        match winapi::replace_field(pid, birth, field, &current, &wanted_fv) {
+                            Ok(true) => {
+                                if let Some(r) = self.records.get_mut(&key) {
+                                    r.original = val_from_field(&current);
+                                    r.applied = wanted;
+                                }
+                            }
+                            _ => {
+                                self.records.remove(&key);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if current != wanted_fv {
+                        match winapi::replace_field(pid, birth, field, &current, &wanted_fv) {
+                            Ok(true) => {
+                                self.records.insert(
+                                    key.clone(),
+                                    Record { pid, birth, field: field.clone(), original: val_from_field(&current), applied: wanted, name },
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(e) => log(&format!("规则应用失败：{} {}：{}", name, field_label(field), e), "warning"),
+                        }
+                    }
+                }
+            }
+        }
+
+        // restore fields that no longer have a matching rule
+        let stale: Vec<(u32, u64, String)> = self.records.keys().filter(|k| !desired.contains_key(*k)).cloned().collect();
+        for key in stale {
+            self.restore_record(&key);
+        }
+    }
+
+    fn restore_record(&mut self, key: &(u32, u64, String)) {
+        let Some(rec) = self.records.get(key).cloned() else {
+            return;
+        };
+        if let Ok(current) = winapi::read_current(rec.pid, rec.birth, &rec.field) {
+            if rec.applied.same(&current) {
+                let original = rec.original.to_field();
+                let _ = winapi::replace_field(rec.pid, rec.birth, &rec.field, &current, &original);
+            }
+        }
+        self.records.remove(key);
+    }
+
+    pub fn restore_all(&mut self, log: &mut dyn FnMut(&str, &str)) {
+        let keys: Vec<(u32, u64, String)> = self.records.keys().cloned().collect();
+        if keys.is_empty() {
+            return;
+        }
+        let count = keys.len();
+        for key in keys {
+            self.restore_record(&key);
+        }
+        log(&format!("调度已暂停，已恢复 {count} 项进程设置。"), "info");
+    }
+}
+
+// ---------------- Game Boost ----------------
+
+const DEFAULT_ISOLATION_EXTRA: [&str; 17] = [
+    "Widgets", "WidgetService", "PhoneExperienceHost", "Spotify", "vlc", "WINWORD", "EXCEL", "POWERPNT", "OUTLOOK", "olk", "ONENOTE",
+    "Acrobat", "AcroRd32", "Code", "devenv", "Notion", "Obsidian",
+];
+const GAME_PATH_FRAGMENTS: [&str; 8] = [
+    "\\steamapps\\common\\", "\\epic games\\", "\\xboxgames\\", "\\gog games\\", "\\gog galaxy\\games\\", "\\ea games\\",
+    "\\ubisoft game launcher\\games\\", "\\riot games\\",
+];
+const NON_GAME_FRAGMENTS: [&str; 19] = [
+    "launcher", "update", "crash", "report", "setup", "install", "unins", "redist", "prereq", "easyanticheat", "battleye", "beservice",
+    "vanguard", "riotclient", "helper", "overlay", "bootstrap", "cefsharp", "service",
+];
+const ABOVE_NORMAL: i64 = 0x8000;
+
+pub fn normalize_exe(value: &str) -> String {
+    let base = value.trim().rsplit(['\\', '/']).next().unwrap_or("");
+    let low = base.to_lowercase();
+    low.strip_suffix(".exe").unwrap_or(&low).to_string()
+}
+
+fn matches_entries(entries: &[String], normalized: &str, path: &str) -> bool {
+    entries.iter().any(|e| {
+        let e = e.trim();
+        if e.is_empty() {
+            return false;
+        }
+        if e.contains('\\') {
+            e.to_lowercase() == path.trim().to_lowercase()
+        } else {
+            normalize_exe(e) == normalized.to_lowercase()
+        }
+    })
+}
+
+pub fn is_game(name: &str, path: &str, manual: &[String], excluded: &[String]) -> bool {
+    let normalized = normalize_exe(name);
+    if normalized.is_empty() {
+        return false;
+    }
+    if matches_entries(excluded, &normalized, path) {
+        return false;
+    }
+    if matches_entries(manual, &normalized, path) {
+        return true;
+    }
+    if path.is_empty() {
+        return false;
+    }
+    let low_path = path.to_lowercase();
+    let low_name = normalized.to_lowercase();
+    GAME_PATH_FRAGMENTS.iter().any(|f| low_path.contains(f)) && !NON_GAME_FRAGMENTS.iter().any(|f| low_name.contains(f))
+}
+
+pub fn is_listed_background(name: &str, path: &str, mode: &str, user_background: &[String]) -> bool {
+    let normalized = normalize_exe(name);
+    if normalized.is_empty() {
+        return false;
+    }
+    if matches_entries(user_background, &normalized, path) {
+        return true;
+    }
+    mode == "Isolation" && DEFAULT_ISOLATION_EXTRA.iter().any(|x| normalize_exe(x) == normalized.to_lowercase())
+}
+
+fn is_anticheat(name: &str) -> bool {
+    let low = name.to_lowercase();
+    ["easyanticheat", "battleye", "vanguard", "riotclient", "beservice"].iter().any(|f| low.contains(f))
+}
+
+pub fn cpu_brand() -> String {
+    let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+    hklm.open_subkey(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+        .and_then(|k| k.get_value::<String, _>("ProcessorNameString"))
+        .unwrap_or_default()
+}
+
+struct Decision {
+    kind: String,
+    game: Option<Vec<u32>>,
+    background: Vec<u32>,
+    reason: String,
+    partitioned: bool,
+}
+
+fn compute_decision(cores: &[CpuCore], brand: &str, mode: &str) -> Decision {
+    let available: Vec<&CpuCore> = cores.iter().filter(|c| c.available()).collect();
+    if available.is_empty() {
+        return Decision { kind: "Unavailable".into(), game: None, background: Vec::new(), reason: "没有可用 CPU Sets".into(), partitioned: false };
+    }
+    let levels: HashSet<u8> = available.iter().map(|c| c.efficiency).collect();
+    if levels.len() >= 2 {
+        let max = *levels.iter().max().unwrap();
+        let min = *levels.iter().min().unwrap();
+        let mut game: Vec<u32> = available.iter().filter(|c| c.efficiency == max).map(|c| c.id).collect();
+        let mut bg: Vec<u32> = available.iter().filter(|c| c.efficiency == min).map(|c| c.id).collect();
+        game.sort_unstable();
+        bg.sort_unstable();
+        let game = if mode == "IntelApo" && brand.to_lowercase().contains("intel") { None } else { Some(game) };
+        Decision {
+            kind: "IntelHybrid".into(),
+            game,
+            background: bg,
+            reason: "混合架构：游戏优先使用性能核，后台限制在能效核".into(),
+            partitioned: true,
+        }
+    } else {
+        Decision {
+            kind: "Flat".into(),
+            game: None,
+            background: Vec::new(),
+            reason: "拓扑无需分区；后台只做优先级/I-O/内存/EcoQoS 让路".into(),
+            partitioned: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct GbView {
+    pub enabled: bool,
+    pub auto_enable: bool,
+    pub auto_suppressed: bool,
+    pub mode: String,
+    pub active_game: Option<String>,
+    pub adjustments: usize,
+    pub reason: String,
+    pub kind: String,
+}
+
+pub struct GameBoost {
+    records: HashMap<(u32, u64, String), Record>,
+    pub active_pid: Option<u32>,
+    pub active_game: Option<String>,
+    pub auto_suppressed: bool,
+    decision: Decision,
+    pub adjustments: usize,
+}
+
+impl GameBoost {
+    pub fn new() -> GameBoost {
+        GameBoost {
+            records: HashMap::new(),
+            active_pid: None,
+            active_game: None,
+            auto_suppressed: false,
+            decision: Decision { kind: "Unavailable".into(), game: None, background: Vec::new(), reason: "Game Boost 已关闭".into(), partitioned: false },
+            adjustments: 0,
+        }
+    }
+
+    pub fn view(&self, settings: &Settings) -> GbView {
+        GbView {
+            enabled: settings.bool_of("gameBoostEnabled", false),
+            auto_enable: settings.bool_of("gameBoostAutoEnable", true),
+            auto_suppressed: self.auto_suppressed,
+            mode: settings.str_of("gameBoostMode", "Automatic"),
+            active_game: self.active_game.clone(),
+            adjustments: self.adjustments,
+            reason: self.decision.reason.clone(),
+            kind: self.decision.kind.clone(),
+        }
+    }
+
+    fn change(&mut self, pid: u32, birth: u64, name: &str, field: &str, wanted: Option<Val>, log: &mut dyn FnMut(&str, &str)) {
+        let key = (pid, birth, field.to_string());
+        let previous = self.records.get(&key).cloned();
+        let current = match winapi::read_current(pid, birth, field) {
+            Ok(v) => v,
+            Err(_) => {
+                self.records.remove(&key);
+                return;
+            }
+        };
+        if let Some(prev) = &previous {
+            if !prev.applied.same(&current) {
+                self.records.remove(&key);
+                log(&format!("Game Boost：{} 的{}被外部修改，保留当前值。", name, field_label(field)), "warning");
+                return;
+            }
+        }
+        let target = match &wanted {
+            Some(w) => w.clone(),
+            None => match &previous {
+                Some(p) => p.original.clone(),
+                None => return,
+            },
+        };
+        let target_fv = target.to_field();
+        if current == target_fv {
+            if wanted.is_none() {
+                self.records.remove(&key);
+            }
+            return;
+        }
+        match winapi::replace_field(pid, birth, field, &current, &target_fv) {
+            Ok(true) => match wanted {
+                Some(_) => {
+                    let original = previous.as_ref().map(|p| p.original.clone()).unwrap_or_else(|| val_from_field(&current));
+                    self.records.insert(key, Record { pid, birth, field: field.to_string(), original, applied: target, name: name.to_string() });
+                }
+                None => {
+                    self.records.remove(&key);
+                }
+            },
+            Ok(false) => {
+                self.records.remove(&key);
+            }
+            Err(e) => {
+                if wanted.is_some() {
+                    log(&format!("Game Boost：{} {} 应用失败：{}", name, field_label(field), e), "warning");
+                }
+            }
+        }
+    }
+
+    pub fn restore(&mut self, reason: &str, log: &mut dyn FnMut(&str, &str)) {
+        let keys: Vec<(u32, u64, String)> = self.records.keys().cloned().collect();
+        for key in keys {
+            if let Some(rec) = self.records.get(&key).cloned() {
+                if let Ok(current) = winapi::read_current(rec.pid, rec.birth, &rec.field) {
+                    if rec.applied.same(&current) {
+                        let original = rec.original.to_field();
+                        let _ = winapi::replace_field(rec.pid, rec.birth, &rec.field, &current, &original);
+                    }
+                }
+            }
+            self.records.remove(&key);
+        }
+        if self.active_game.is_some() {
+            log(&format!("Game Boost：{reason}，已恢复游戏会话影响。"), "info");
+        }
+        self.active_pid = None;
+        self.active_game = None;
+        self.adjustments = 0;
+    }
+
+    pub fn tick(
+        &mut self,
+        rows: &[ProcRow],
+        foreground: u32,
+        settings: &mut Settings,
+        cores: &[CpuCore],
+        brand: &str,
+        log: &mut dyn FnMut(&str, &str),
+    ) {
+        let mut enabled = settings.bool_of("gameBoostEnabled", false);
+        let auto_enable = settings.bool_of("gameBoostAutoEnable", true);
+        let manual = settings.list_of("gameBoostManualGames");
+        let excluded = settings.list_of("gameBoostExcludedGames");
+        let fg_row = rows.iter().find(|r| r.pid == foreground && r.editable);
+        let fg_is_game = fg_row.map(|r| is_game(&r.name, &r.path, &manual, &excluded)).unwrap_or(false);
+
+        if !enabled {
+            let detected = if auto_enable && !self.auto_suppressed && fg_is_game { fg_row } else { None };
+            match detected {
+                None => {
+                    if self.active_game.is_some() || !self.records.is_empty() {
+                        self.restore("已关闭", log);
+                    }
+                    let waiting = auto_enable && !self.auto_suppressed;
+                    self.decision = Decision {
+                        kind: "Unavailable".into(),
+                        game: None,
+                        background: Vec::new(),
+                        reason: if waiting { "等待检测到游戏后自动开启".into() } else { "Game Boost 已关闭".into() },
+                        partitioned: false,
+                    };
+                    return;
+                }
+                Some(row) => {
+                    if let Err(e) = settings.set_values(&[("gameBoostEnabled", json!(true))]) {
+                        self.decision.reason = format!("自动开启失败：{e}");
+                        return;
+                    }
+                    log(&format!("Game Boost：检测到游戏 {}，已自动开启。", row.name), "info");
+                    enabled = true;
+                }
+            }
+        }
+        let _ = enabled;
+        let mode = settings.str_of("gameBoostMode", "Automatic");
+        let decision = compute_decision(cores, brand, &mode);
+        if !fg_is_game {
+            self.decision = decision;
+            if self.active_game.is_some() {
+                self.restore("游戏已退出或不再在前台", log);
+            }
+            return;
+        }
+        let row = fg_row.unwrap();
+        if let Some(pid) = self.active_pid {
+            if pid != row.pid {
+                self.restore("切换到另一个游戏", log);
+            }
+        }
+        if self.active_game.is_none() {
+            log(&format!("Game Boost：识别到前台游戏 {}", row.name), "info");
+        }
+        self.active_pid = Some(row.pid);
+        self.active_game = Some(row.name.clone());
+
+        let apo_list = settings.list_of("gameBoostApoGames");
+        let apo = mode == "IntelApo" && matches_entries(&apo_list, &normalize_exe(&row.name), &row.path);
+        if let Some(ids) = decision.game.clone() {
+            if !apo {
+                self.change(row.pid, row.birth, &row.name, "cpu", Some(Val::Ids(ids)), log);
+            }
+        }
+        self.change(row.pid, row.birth, &row.name, "efficiency", Some(Val::Int(2)), log);
+        if settings.bool_of("gameBoostAboveNormalPriority", false) {
+            self.change(row.pid, row.birth, &row.name, "priority", Some(Val::Int(ABOVE_NORMAL)), log);
+        }
+        let bg_ids = decision.background.clone();
+        let suppress = settings.bool_of("gameBoostBackgroundSuppression", true);
+        let apply_eco = suppress || mode == "Isolation";
+        let user_bg = settings.list_of("gameBoostBackgroundProcesses");
+        let bg_rows: Vec<(u32, u64, String)> = rows
+            .iter()
+            .filter(|r| r.pid != row.pid && r.editable && !is_anticheat(&r.name) && is_listed_background(&r.name, &r.path, &mode, &user_bg))
+            .map(|r| (r.pid, r.birth, r.name.clone()))
+            .collect();
+        for (pid, birth, name) in bg_rows {
+            if !bg_ids.is_empty() {
+                self.change(pid, birth, &name, "cpu", Some(Val::Ids(bg_ids.clone())), log);
+            }
+            if apply_eco {
+                self.change(pid, birth, &name, "efficiency", Some(Val::Int(1)), log);
+            }
+            if suppress {
+                self.change(pid, birth, &name, "priority", Some(Val::Int(0x40)), log);
+                self.change(pid, birth, &name, "io_priority", Some(Val::Int(0)), log);
+                self.change(pid, birth, &name, "memory_priority", Some(Val::Int(1)), log);
+            }
+        }
+        self.decision = decision;
+        self.adjustments = self.records.keys().map(|k| k.0).collect::<HashSet<u32>>().len();
+    }
+}
+
+// ---------------- power plans ----------------
+
+#[derive(Clone)]
+pub struct PowerPlan {
+    pub guid: String,
+    pub name: String,
+    pub active: bool,
+}
+
+fn is_guid_token(token: &str) -> bool {
+    let t = token.trim_matches(|c| c == '{' || c == '}');
+    let parts: Vec<&str> = t.split('-').collect();
+    parts.len() == 5
+        && parts.iter().map(|p| p.len()).eq([8usize, 4, 4, 4, 12])
+        && t.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+pub fn list_plans() -> Result<Vec<PowerPlan>, String> {
+    let out = Command::new("powercfg.exe")
+        .arg("/list")
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("无法运行 powercfg：{e}"))?;
+    if out.status.code() != Some(0) {
+        return Err("powercfg 无法列出电源计划".to_string());
+    }
+    let text = winapi::decode_oem(&out.stdout);
+    let mut plans = Vec::new();
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(pos) = tokens.iter().position(|t| is_guid_token(t)) else {
+            continue;
+        };
+        let guid = tokens[pos].trim_matches(|c| c == '{' || c == '}').to_string();
+        let active = tokens[pos + 1..].iter().any(|t| t.contains('*'));
+        let name = tokens[pos + 1..]
+            .iter()
+            .filter(|t| !t.contains('*'))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim()
+            .to_string();
+        plans.push(PowerPlan { guid: guid.clone(), name: if name.is_empty() { guid } else { name }, active });
+    }
+    Ok(plans)
+}
+
+pub fn set_plan(guid: &str) -> Result<(), String> {
+    let out = Command::new("powercfg.exe")
+        .args(["/setactive", guid])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("无法运行 powercfg：{e}"))?;
+    if out.status.code() != Some(0) {
+        return Err(format!("切换电源计划失败：{}", winapi::decode_oem(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+pub fn active_plan() -> Option<String> {
+    list_plans().ok()?.into_iter().find(|p| p.active).map(|p| p.guid)
+}
+
+/// Import a `.pow` file; returns the GUID Windows printed when it can be parsed.
+pub fn import_plan(path: &str) -> Result<Option<String>, String> {
+    let out = Command::new("powercfg.exe")
+        .args(["/import", path])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("无法运行 powercfg：{e}"))?;
+    if out.status.code() != Some(0) {
+        let msg = format!("{} {}", winapi::decode_oem(&out.stdout), winapi::decode_oem(&out.stderr));
+        return Err(format!("导入电源计划失败：{}", msg.trim()));
+    }
+    let text = format!("{} {}", winapi::decode_oem(&out.stdout), winapi::decode_oem(&out.stderr));
+    let mut guid = String::new();
+    for token in text.split(|c: char| c.is_whitespace() || c == '{' || c == '}') {
+        if is_guid_token(token) {
+            guid = token.trim_matches(|c| c == '{' || c == '}').to_lowercase();
+            break;
+        }
+    }
+    Ok(if guid.is_empty() { None } else { Some(guid) })
+}
+
+pub fn delete_plan(guid: &str) -> Result<(), String> {
+    let out = Command::new("powercfg.exe")
+        .args(["/delete", guid])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("无法运行 powercfg：{e}"))?;
+    if out.status.code() != Some(0) {
+        let msg = format!("{} {}", winapi::decode_oem(&out.stdout), winapi::decode_oem(&out.stderr));
+        return Err(format!("删除电源计划失败：{}", msg.trim()));
+    }
+    Ok(())
+}
+
+// ---------------- embedded power plans ----------------
+
+pub struct EmbeddedPlan {
+    pub key: &'static str,
+    pub file: &'static str,
+    pub vendor: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub aliases: &'static [&'static str],
+}
+
+pub const EMBEDDED_PLANS: &[EmbeddedPlan] = &[
+    EmbeddedPlan {
+        key: "amd",
+        file: "YGY(AMD).power",
+        vendor: "amd",
+        name: "YGY（AMD）",
+        description: "AMD 平台内置调度计划；导入后可与其他计划一样临时启用或删除。",
+        aliases: &["ygy(amd)", "ygy amd", "ygy（amd）", "ygy-amd"],
+    },
+    EmbeddedPlan {
+        key: "intel",
+        file: "YGY(INTEL).power",
+        vendor: "intel",
+        name: "YGY（Intel）",
+        description: "Intel 平台内置调度计划；导入后可与其他计划一样临时启用或删除。",
+        aliases: &["ygy(intel)", "ygy intel", "ygy（intel）", "ygy-intel", "ygy1.1"],
+    },
+];
+
+static EMBEDDED_AMD: &[u8] = include_bytes!("../assets/PowerPlans/YGY(AMD).power");
+static EMBEDDED_INTEL: &[u8] = include_bytes!("../assets/PowerPlans/YGY(INTEL).power");
+
+pub fn embedded_plan(key: &str) -> Option<&'static EmbeddedPlan> {
+    EMBEDDED_PLANS.iter().find(|m| m.key.eq_ignore_ascii_case(key.trim()))
+}
+
+pub fn embedded_plan_bytes(key: &str) -> Option<&'static [u8]> {
+    match key.trim().to_lowercase().as_str() {
+        "amd" => Some(EMBEDDED_AMD),
+        "intel" => Some(EMBEDDED_INTEL),
+        _ => None,
+    }
+}
+
+/// External folder shipped next to the EXE: `assets\PowerPlans` (or `_internal\assets\PowerPlans`).
+pub fn embedded_plan_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    for candidate in [dir.join("assets").join("PowerPlans"), dir.join("_internal").join("assets").join("PowerPlans")] {
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn cpu_vendor() -> String {
+    if cpu_brand().to_lowercase().contains("amd") {
+        "amd".to_string()
+    } else {
+        "intel".to_string()
+    }
+}
+
+fn norm_plan_name(name: &str) -> String {
+    name.trim().to_lowercase().replace('（', "(").replace('）', ")")
+}
+
+pub fn match_embedded_plan(name: &str) -> Option<&'static EmbeddedPlan> {
+    let low = name.trim().to_lowercase();
+    let normalized = norm_plan_name(name);
+    for meta in EMBEDDED_PLANS {
+        if low == meta.name.to_lowercase()
+            || normalized == norm_plan_name(meta.name)
+            || meta.aliases.iter().any(|a| *a == low || *a == normalized)
+        {
+            return Some(meta);
+        }
+    }
+    None
+}
+
+pub fn rename_plan(guid: &str, name: &str, description: &str) -> Result<(), String> {
+    let out = Command::new("powercfg.exe")
+        .args(["/changename", guid, name, description])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("无法运行 powercfg：{e}"))?;
+    if out.status.code() != Some(0) {
+        return Err(format!("重命名电源计划失败：{}", winapi::decode_oem(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+/// Import one of the bundled `.pow` plans; prefers the external `assets\PowerPlans` folder next to
+/// the EXE (so the package can be updated without rebuilding) and falls back to the embedded copy.
+pub fn import_embedded_plan(key: &str) -> Result<Option<String>, String> {
+    let meta = embedded_plan(key).ok_or_else(|| "未知的内置电源计划".to_string())?;
+    let external = embedded_plan_dir().map(|d| d.join(meta.file)).filter(|p| p.is_file());
+    let (path, temp): (std::path::PathBuf, Option<std::path::PathBuf>) = match external {
+        Some(p) => (p, None),
+        None => {
+            let bytes = embedded_plan_bytes(meta.key).ok_or_else(|| "内置电源计划文件缺失".to_string())?;
+            let tmp = std::env::temp_dir().join(format!("ygy-embedded-{}.pow", meta.key));
+            std::fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败：{e}"))?;
+            (tmp.clone(), Some(tmp))
+        }
+    };
+    let result = import_plan(&path.to_string_lossy());
+    if let Some(tmp) = temp {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let guid = result?;
+    if let Some(g) = &guid {
+        let _ = rename_plan(g, meta.name, meta.description);
+    }
+    Ok(guid)
+}
