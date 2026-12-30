@@ -1,0 +1,33 @@
+// Resource script: embeds the application icon and version info into ygy.exe.
+// Compiled by build.rs with the Windows SDK rc.exe (no external crates needed).
+
+1 ICON "ygy-icon.ico"
+
+1 VERSIONINFO
+FILEVERSION 2,0,5,0
+PRODUCTVERSION 2,0,5,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "YGY Process Scheduler contributors"
+            VALUE "FileDescription", "YGY Process Scheduler"
+            VALUE "FileVersion", "2.0.5"
+            VALUE "InternalName", "ygy"
+            VALUE "LegalCopyright", "Copyright (c) 2026 YGY Process Scheduler contributors"
+            VALUE "OriginalFilename", "ygy.exe"
+            VALUE "ProductName", "YGY Process Scheduler"
+            VALUE "ProductVersion", "2.0.5"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

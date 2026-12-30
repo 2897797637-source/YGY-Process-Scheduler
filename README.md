@@ -81,6 +81,8 @@ cargo build --release
 # 产物：target\release\ygy.exe
 ```
 
+`build.rs` 会自动调用 Windows SDK 的 `rc.exe`（在 `PATH` 或 `Windows Kits\10\bin\<版本>\x64\` 中查找，也可用环境变量 `YGY_RC_EXE` 指定），把 `assets\ygy.rc` 编译为资源并链接进 exe，使资源管理器、任务栏、Alt-Tab 与文件属性显示 YGY 面具图标和版本信息。找不到 `rc.exe` 时构建仍会成功，只是 exe 不带图标资源。
+
 ## 命令行
 
 ```
@@ -103,7 +105,8 @@ ygy --resume-rules          启动图形界面并立即启用已保存的规则
 ```
 ygy-rust/
 ├─ Cargo.toml / Cargo.lock
-├─ assets/            scene-native.png · hero-emblem.png · ygy-icon.png · PowerPlans/YGY(AMD).power · YGY(INTEL).power
+├─ build.rs           编译 assets/ygy.rc，把图标与版本信息嵌入 exe
+├─ assets/            scene-native.png · hero-emblem.png · ygy-icon.png · ygy-icon.ico · ygy.rc · PowerPlans/YGY(AMD).power · YGY(INTEL).power
 └─ src/
    ├─ main.rs         入口、CLI、窗口与图标
    ├─ ui.rs           egui 界面（首页 / 进程 / 掩码 / 规则 / 电源 / 诊断 / 活动 / 微调 / 中断 / 设置）
