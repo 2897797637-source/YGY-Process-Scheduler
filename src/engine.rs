@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 pub const PRIORITIES: [(&str, i64); 5] = [("idle", 0x40), ("below", 0x4000), ("normal", 0x20), ("above", 0x8000), ("high", 0x80)];
 pub const SCOPES: [(&str, &str); 3] = [("always", "始终"), ("foreground", "前台"), ("background", "后台")];
@@ -38,14 +40,14 @@ pub fn priority_key(value: i64) -> &'static str {
         _ => "keep",
     }
 }
-pub fn priority_label(value: i64) -> &'static str {
+pub fn priority_label(value: i64) -> String {
     match value {
-        0x40 => "空闲",
-        0x4000 => "低于正常",
-        0x20 => "正常",
-        0x8000 => "高于正常",
-        0x80 => "高",
-        _ => "其他",
+        0x40 => crate::i18n::tr("空闲"),
+        0x4000 => crate::i18n::tr("低于正常"),
+        0x20 => crate::i18n::tr("正常"),
+        0x8000 => crate::i18n::tr("高于正常"),
+        0x80 => crate::i18n::tr("高"),
+        _ => crate::i18n::tr("其他"),
     }
 }
 
@@ -121,16 +123,16 @@ pub fn load_rules() -> (Vec<Rule>, Option<String>) {
         return (Vec::new(), None);
     };
     if doc.get("version").and_then(|v| v.as_i64()) != Some(1) {
-        return (Vec::new(), Some("配置格式错误或版本不受支持".to_string()));
+        return (Vec::new(), Some(crate::i18n::tr("配置格式错误或版本不受支持").to_string()));
     }
     let Some(arr) = doc.get("rules").and_then(|v| v.as_array()) else {
-        return (Vec::new(), Some("配置格式错误或版本不受支持".to_string()));
+        return (Vec::new(), Some(crate::i18n::tr("配置格式错误或版本不受支持").to_string()));
     };
     let mut rules = Vec::new();
     for item in arr {
         match serde_json::from_value::<Rule>(item.clone()) {
             Ok(r) => rules.push(r),
-            Err(e) => return (Vec::new(), Some(format!("规则字段错误：{e}"))),
+            Err(e) => return (Vec::new(), Some((if crate::i18n::en() { format!("Rule field error: {e}") } else { format!("规则字段错误：{e}") }))),
         }
     }
     (rules, None)
@@ -139,48 +141,48 @@ pub fn load_rules() -> (Vec<Rule>, Option<String>) {
 pub fn validate_rule(r: &Rule) -> Result<(), String> {
     let t = r.target.as_str();
     if t.is_empty() || t != t.trim() || t.len() > 32767 {
-        return Err("请输入可执行文件名或完整路径".to_string());
+        return Err(crate::i18n::tr("请输入可执行文件名或完整路径").to_string());
     }
     if t.contains('"') || t.contains('\r') || t.contains('\n') || t.contains('\0') {
-        return Err("目标包含非法字符".to_string());
+        return Err(crate::i18n::tr("目标包含非法字符").to_string());
     }
     if r.pattern {
         let low = t.to_lowercase();
         if !(low.ends_with(".exe") || low.ends_with(".ex?") || low.ends_with(".e?e") || low.ends_with(".*")) {
-            return Err("路径模式必须以 .exe 或通配扩展结尾".to_string());
+            return Err(crate::i18n::tr("路径模式必须以 .exe 或通配扩展结尾").to_string());
         }
     } else if !t.to_lowercase().ends_with(".exe") || t.contains('*') || t.contains('?') {
-        return Err("只接受精确的 .exe 文件名或路径，不接受通配符".to_string());
+        return Err(crate::i18n::tr("只接受精确的 .exe 文件名或路径，不接受通配符").to_string());
     }
     if !SCOPES.iter().any(|(k, _)| *k == r.scope) {
-        return Err("规则时机无效".to_string());
+        return Err(crate::i18n::tr("规则时机无效").to_string());
     }
     if r.priority != "keep" && priority_value(&r.priority).is_none() {
-        return Err("优先级无效".to_string());
+        return Err(crate::i18n::tr("优先级无效").to_string());
     }
     if !CPU_KINDS.iter().any(|(k, _)| *k == r.cpu) {
-        return Err("CPU 策略无效".to_string());
+        return Err(crate::i18n::tr("CPU 策略无效").to_string());
     }
     if !MEMORY_PRIORITIES.iter().any(|(k, _)| *k == r.memory_priority) {
-        return Err("内存优先级无效".to_string());
+        return Err(crate::i18n::tr("内存优先级无效").to_string());
     }
     if !IO_PRIORITIES.iter().any(|(k, _)| *k == r.io_priority) {
-        return Err("I/O 优先级无效".to_string());
+        return Err(crate::i18n::tr("I/O 优先级无效").to_string());
     }
     if !EFFICIENCY_MODES.iter().any(|(k, _)| *k == r.efficiency) {
-        return Err("效率模式无效".to_string());
+        return Err(crate::i18n::tr("效率模式无效").to_string());
     }
     if !ASSIGNMENTS.iter().any(|(k, _)| *k == r.assignment) {
-        return Err("CPU 分配模式无效".to_string());
+        return Err(crate::i18n::tr("CPU 分配模式无效").to_string());
     }
     if r.cpu == "mask" && r.selection.trim().is_empty() {
-        return Err("请选择一个命名核心掩码".to_string());
+        return Err(crate::i18n::tr("请选择一个命名核心掩码").to_string());
     }
     if r.cpu == "logical" && r.selection.trim().is_empty() {
-        return Err("请填写逻辑 CPU，如 G0:0,G0:1".to_string());
+        return Err(crate::i18n::tr("请填写逻辑 CPU，如 G0:0,G0:1").to_string());
     }
     if !r.has_action() {
-        return Err("规则至少应修改一项设置".to_string());
+        return Err(crate::i18n::tr("规则至少应修改一项设置").to_string());
     }
     Ok(())
 }
@@ -191,7 +193,7 @@ pub fn save_rules(rules: &[Rule]) -> Result<(), String> {
         validate_rule(r)?;
         let key = (target_key(&r.target), r.scope.clone());
         if !seen.insert(key) {
-            return Err(format!("同一目标和时机有重复规则：{}", r.target));
+            return Err(if crate::i18n::en() { format!("Duplicate rule for the same target and timing: {}", r.target) } else { format!("同一目标和时机有重复规则：{}", r.target) });
         }
     }
     let rows: Vec<Value> = rules.iter().map(|r| serde_json::to_value(r).unwrap_or(Value::Null)).collect();
@@ -312,15 +314,15 @@ pub fn val_from_field(f: &FieldValue) -> Val {
     }
 }
 
-pub fn field_label(field: &str) -> &'static str {
+pub fn field_label(field: &str) -> String {
     match field {
-        "priority" => "优先级",
-        "memory_priority" => "内存优先级",
-        "io_priority" => "I/O 优先级",
-        "efficiency" => "效率模式",
-        "cpu" => "CPU Sets",
-        "affinity" => "亲和性",
-        _ => "设置",
+        "priority" => crate::i18n::tr("优先级"),
+        "memory_priority" => crate::i18n::tr("内存优先级"),
+        "io_priority" => crate::i18n::tr("I/O 优先级"),
+        "efficiency" => crate::i18n::tr("效率模式"),
+        "cpu" => "CPU Sets".to_string(),
+        "affinity" => crate::i18n::tr("亲和性"),
+        _ => crate::i18n::tr("设置"),
     }
 }
 
@@ -526,7 +528,7 @@ impl Engine {
                 desired.insert(key, (val, row.name.clone(), rule.target.clone()));
                 let log_key = (row.pid, row.birth, rule.target.clone());
                 if fresh && self.logged.insert(log_key) {
-                    log(&format!("规则匹配：{} ← {}", row.name, rule.target), "info");
+                    log(&if crate::i18n::en() { format!("Rule matched: {} ← {}", row.name, rule.target) } else { format!("规则匹配：{} ← {}", row.name, rule.target) }, "info");
                 }
             }
         }
@@ -556,7 +558,7 @@ impl Engine {
                                     }
                                 }
                                 Ok(false) => {}
-                                Err(e) => log(&format!("规则应用失败：{} {}：{}", name, field_label(field), e), "warning"),
+                                Err(e) => log(&if crate::i18n::en() { format!("Rule apply failed: {} {}: {}", name, field_label(field), e) } else { format!("规则应用失败：{} {}：{}", name, field_label(field), e) }, "warning"),
                             }
                         }
                     } else {
@@ -584,7 +586,7 @@ impl Engine {
                                 );
                             }
                             Ok(false) => {}
-                            Err(e) => log(&format!("规则应用失败：{} {}：{}", name, field_label(field), e), "warning"),
+                            Err(e) => log(&if crate::i18n::en() { format!("Rule apply failed: {} {}: {}", name, field_label(field), e) } else { format!("规则应用失败：{} {}：{}", name, field_label(field), e) }, "warning"),
                         }
                     }
                 }
@@ -620,7 +622,7 @@ impl Engine {
         for key in keys {
             self.restore_record(&key);
         }
-        log(&format!("调度已暂停，已恢复 {count} 项进程设置。"), "info");
+        log(&(if crate::i18n::en() { format!("Scheduling paused; restored {count} process setting(s).") } else { format!("调度已暂停，已恢复 {count} 项进程设置。") }), "info");
     }
 }
 
@@ -630,13 +632,39 @@ const DEFAULT_ISOLATION_EXTRA: [&str; 17] = [
     "Widgets", "WidgetService", "PhoneExperienceHost", "Spotify", "vlc", "WINWORD", "EXCEL", "POWERPNT", "OUTLOOK", "olk", "ONENOTE",
     "Acrobat", "AcroRd32", "Code", "devenv", "Notion", "Obsidian",
 ];
-const GAME_PATH_FRAGMENTS: [&str; 8] = [
-    "\\steamapps\\common\\", "\\epic games\\", "\\xboxgames\\", "\\gog games\\", "\\gog galaxy\\games\\", "\\ea games\\",
-    "\\ubisoft game launcher\\games\\", "\\riot games\\",
+/// Well-known platform install directories (lowercase, backslash separated).
+const GAME_PATH_FRAGMENTS: [&str; 18] = [
+    "\\steamapps\\common\\",
+    "\\epic games\\",
+    "\\xboxgames\\",
+    "\\gog games\\",
+    "\\gog galaxy\\games\\",
+    "\\ea games\\",
+    "\\ubisoft game launcher\\games\\",
+    "\\riot games\\",
+    "\\battle.net\\",
+    "\\blizzard entertainment\\",
+    "\\wegameapps\\",
+    "\\tencent games\\",
+    "\\amazon games\\",
+    "\\rockstar games\\",
+    "\\bethesda.net launcher\\games\\",
+    "\\paradox interactive\\games\\",
+    "\\itch games\\",
+    "\\games\\",
 ];
-const NON_GAME_FRAGMENTS: [&str; 19] = [
-    "launcher", "update", "crash", "report", "setup", "install", "unins", "redist", "prereq", "easyanticheat", "battleye", "beservice",
-    "vanguard", "riotclient", "helper", "overlay", "bootstrap", "cefsharp", "service",
+/// Executable name suffixes that are almost always shipped game binaries (Unreal "Shipping" builds).
+const GAME_NAME_FRAGMENTS: [&str; 3] = ["-win64-shipping", "-win32-shipping", "-shipping"];
+/// Launchers, updaters, crash reporters, anti-cheat and helper processes that live inside game folders.
+const NON_GAME_FRAGMENTS: [&str; 49] = [
+    "launcher", "update", "crash", "report", "setup", "install", "unins", "redist", "prereq",
+    "easyanticheat", "battleye", "beservice", "vanguard", "riotclient", "helper", "overlay",
+    "bootstrap", "cefsharp", "service", "repair", "patcher", "webhelper", "subprocess", "cef",
+    "dxsetup", "vcredist", "oalinst", "eac_", "start_protected_game", "steamerrorreporter",
+    "steamwebhelper", "gameoverlayui", "galaxyclient", "epicgameslauncher", "ubisoftconnect",
+    "upc", "battle.net", "wegame", "txgameassistant", "tencentdl", "riotclientservices",
+    "riotclientux", "unrealcefsubprocess", "crashpad", "handler", "editor", "steamworks",
+    "steamvr", "unityplayer",
 ];
 const ABOVE_NORMAL: i64 = 0x8000;
 
@@ -660,6 +688,256 @@ fn matches_entries(entries: &[String], normalized: &str, path: &str) -> bool {
     })
 }
 
+struct GameIndex {
+    built_at: Instant,
+    roots: Vec<String>,
+}
+
+impl GameIndex {
+    fn matches(&self, low_path: &str) -> bool {
+        self.roots.iter().any(|r| {
+            low_path.len() > r.len() && low_path.starts_with(r.as_str()) && low_path.as_bytes()[r.len()] == b'\\'
+        })
+    }
+}
+
+static GAME_INDEX: OnceLock<Mutex<GameIndex>> = OnceLock::new();
+static MARKER_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+
+fn norm_root(p: &str) -> Option<String> {
+    let mut s = p.trim().trim_matches('"').replace('/', "\\").to_lowercase();
+    while s.ends_with('\\') {
+        s.pop();
+    }
+    if s.len() < 6 || !s.contains(":\\") {
+        return None;
+    }
+    const GENERIC: [&str; 6] = ["c:\\program files", "c:\\program files (x86)", "c:\\windows", "c:\\users", "c:\\programdata", "c:\\"];
+    if GENERIC.iter().any(|g| s == *g) {
+        return None;
+    }
+    Some(s)
+}
+
+fn second_quoted(line: &str) -> Option<String> {
+    let mut parts = line.split('"');
+    parts.next();
+    parts.next()?;
+    let v = parts.next()?;
+    let v = v.trim();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
+fn acf_installdir(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.to_lowercase().starts_with("\"installdir\"") {
+            return second_quoted(t);
+        }
+    }
+    None
+}
+
+fn steam_roots(out: &mut Vec<String>) {
+    let mut steam_dirs: Vec<String> = Vec::new();
+    for (root, sub) in [
+        (winreg::enums::HKEY_CURRENT_USER, r"Software\Valve\Steam"),
+        (winreg::enums::HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"),
+        (winreg::enums::HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam"),
+    ] {
+        if let Ok(key) = winreg::RegKey::predef(root).open_subkey(sub) {
+            if let Ok(p) = key.get_value::<String, _>("SteamPath").or_else(|_| key.get_value::<String, _>("InstallPath")) {
+                if !p.is_empty() {
+                    steam_dirs.push(p);
+                }
+            }
+        }
+    }
+    for sd in steam_dirs {
+        let base = std::path::PathBuf::from(sd.replace('/', "\\"));
+        let mut libs: Vec<std::path::PathBuf> = vec![base.clone()];
+        let vdf = base.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(text) = std::fs::read_to_string(&vdf) {
+            for line in text.lines() {
+                let t = line.trim();
+                let low = t.to_lowercase();
+                let looks_lib = low.starts_with("\"path\"")
+                    || t.starts_with('"') && t.split('"').nth(1).map(|k| k.chars().all(|c| c.is_ascii_digit()) && !k.is_empty()).unwrap_or(false);
+                if looks_lib {
+                    if let Some(v) = second_quoted(t) {
+                        let v = v.replace("\\\\", "\\");
+                        if v.len() > 2 && (v.contains(":\\") || v.contains(":/")) {
+                            libs.push(std::path::PathBuf::from(v));
+                        }
+                    }
+                }
+            }
+        }
+        for lib in libs {
+            let apps = lib.join("steamapps");
+            let common = apps.join("common");
+            let mut any_manifest = false;
+            if let Ok(rd) = std::fs::read_dir(&apps) {
+                for e in rd.flatten() {
+                    let fname = e.file_name().to_string_lossy().to_lowercase();
+                    if fname.starts_with("appmanifest_") && fname.ends_with(".acf") {
+                        if let Ok(text) = std::fs::read_to_string(e.path()) {
+                            if let Some(dir) = acf_installdir(&text) {
+                                out.push(common.join(dir).to_string_lossy().to_string());
+                                any_manifest = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !any_manifest && common.is_dir() {
+                out.push(common.to_string_lossy().to_string());
+            }
+        }
+    }
+}
+
+fn epic_roots(out: &mut Vec<String>) {
+    let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+    let dir = std::path::PathBuf::from(pd).join("Epic").join("EpicGamesLauncher").join("Data").join("Manifests");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().to_lowercase().ends_with(".item") {
+                if let Some(doc) = store::read_json(&e.path()) {
+                    if let Some(loc) = doc.get("InstallLocation").and_then(|v| v.as_str()) {
+                        if !loc.is_empty() {
+                            out.push(loc.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn enum_reg_roots(out: &mut Vec<String>, root: winreg::HKEY, subs: &[&str], value: &str) {
+    for sub in subs {
+        if let Ok(key) = winreg::RegKey::predef(root).open_subkey(sub) {
+            for name in key.enum_keys().flatten() {
+                if let Ok(k) = key.open_subkey(&name) {
+                    if let Ok(p) = k.get_value::<String, _>(value) {
+                        if !p.is_empty() {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn gog_roots(out: &mut Vec<String>) {
+    for root in [winreg::enums::HKEY_LOCAL_MACHINE, winreg::enums::HKEY_CURRENT_USER] {
+        enum_reg_roots(out, root, &[r"SOFTWARE\WOW6432Node\GOG.com\Games", r"SOFTWARE\GOG.com\Games"], "path");
+    }
+}
+
+fn ubisoft_roots(out: &mut Vec<String>) {
+    enum_reg_roots(out, winreg::enums::HKEY_LOCAL_MACHINE, &[r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs", r"SOFTWARE\Ubisoft\Launcher\Installs"], "InstallDir");
+}
+
+fn ea_roots(out: &mut Vec<String>) {
+    enum_reg_roots(out, winreg::enums::HKEY_LOCAL_MACHINE, &[r"SOFTWARE\WOW6432Node\EA Games", r"SOFTWARE\EA Games"], "Install Dir");
+}
+
+fn blizzard_roots(out: &mut Vec<String>) {
+    enum_reg_roots(out, winreg::enums::HKEY_LOCAL_MACHINE, &[r"SOFTWARE\WOW6432Node\Blizzard Entertainment", r"SOFTWARE\Blizzard Entertainment"], "InstallPath");
+}
+
+fn build_game_index() -> GameIndex {
+    let mut raw: Vec<String> = Vec::new();
+    steam_roots(&mut raw);
+    epic_roots(&mut raw);
+    gog_roots(&mut raw);
+    ubisoft_roots(&mut raw);
+    ea_roots(&mut raw);
+    blizzard_roots(&mut raw);
+    let mut roots: Vec<String> = raw.iter().filter_map(|p| norm_root(p)).collect();
+    roots.sort();
+    roots.dedup();
+    GameIndex { built_at: Instant::now(), roots }
+}
+
+fn installed_game_match(low_path: &str) -> bool {
+    let slot = GAME_INDEX.get_or_init(|| Mutex::new(build_game_index()));
+    let mut guard = match slot.lock() {
+        Ok(g) => g,
+        Err(poison) => poison.into_inner(),
+    };
+    if guard.built_at.elapsed().as_secs() >= 120 {
+        *guard = build_game_index();
+    }
+    guard.matches(low_path)
+}
+
+fn detect_engine_marker(low_path: &str) -> bool {
+    let p = std::path::Path::new(low_path);
+    let Some(dir) = p.parent() else {
+        return false;
+    };
+    // Unity: UnityPlayer.dll next to the game executable.
+    if dir.join("UnityPlayer.dll").exists() {
+        return true;
+    }
+    // GameMaker: data.win next to the executable.
+    if dir.join("data.win").exists() {
+        return true;
+    }
+    // Godot: <exe>.pck or any .pck pack next to the executable.
+    if let Some(stem) = p.file_stem() {
+        let mut n = stem.to_os_string();
+        n.push(".pck");
+        if dir.join(&n).exists() {
+            return true;
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().to_lowercase().ends_with(".pck") {
+                return true;
+            }
+        }
+    }
+    // Unreal: <Game>\Binaries\Win64\Game.exe with <Game>\Content\Paks or <Game>\Content\Paks.
+    if let Some(parent) = dir.parent() {
+        if parent.join("Content").join("Paks").is_dir() {
+            return true;
+        }
+        if let Some(game_root) = parent.parent() {
+            if game_root.join("Content").join("Paks").is_dir() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_engine_marker(low_path: &str) -> bool {
+    let cache = MARKER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(c) = cache.lock() {
+        if let Some(v) = c.get(low_path) {
+            return *v;
+        }
+    }
+    let found = detect_engine_marker(low_path);
+    if let Ok(mut c) = cache.lock() {
+        if c.len() > 512 {
+            c.clear();
+        }
+        c.insert(low_path.to_string(), found);
+    }
+    found
+}
+
 pub fn is_game(name: &str, path: &str, manual: &[String], excluded: &[String]) -> bool {
     let normalized = normalize_exe(name);
     if normalized.is_empty() {
@@ -674,9 +952,21 @@ pub fn is_game(name: &str, path: &str, manual: &[String], excluded: &[String]) -
     if path.is_empty() {
         return false;
     }
-    let low_path = path.to_lowercase();
+    let low_path = path.to_lowercase().replace('/', "\\");
     let low_name = normalized.to_lowercase();
-    GAME_PATH_FRAGMENTS.iter().any(|f| low_path.contains(f)) && !NON_GAME_FRAGMENTS.iter().any(|f| low_name.contains(f))
+    if NON_GAME_FRAGMENTS.iter().any(|f| low_name.contains(f)) {
+        return false;
+    }
+    if GAME_PATH_FRAGMENTS.iter().any(|f| low_path.contains(f)) {
+        return true;
+    }
+    if GAME_NAME_FRAGMENTS.iter().any(|f| low_name.ends_with(f)) {
+        return true;
+    }
+    if installed_game_match(&low_path) {
+        return true;
+    }
+    has_engine_marker(&low_path)
 }
 
 pub fn is_listed_background(name: &str, path: &str, mode: &str, user_background: &[String]) -> bool {
@@ -713,7 +1003,7 @@ struct Decision {
 fn compute_decision(cores: &[CpuCore], brand: &str, mode: &str) -> Decision {
     let available: Vec<&CpuCore> = cores.iter().filter(|c| c.available()).collect();
     if available.is_empty() {
-        return Decision { kind: "Unavailable".into(), game: None, background: Vec::new(), reason: "没有可用 CPU Sets".into(), partitioned: false };
+        return Decision { kind: "Unavailable".into(), game: None, background: Vec::new(), reason: crate::i18n::tr("没有可用 CPU Sets").into(), partitioned: false };
     }
     let levels: HashSet<u8> = available.iter().map(|c| c.efficiency).collect();
     if levels.len() >= 2 {
@@ -728,7 +1018,7 @@ fn compute_decision(cores: &[CpuCore], brand: &str, mode: &str) -> Decision {
             kind: "IntelHybrid".into(),
             game,
             background: bg,
-            reason: "混合架构：游戏优先使用性能核，后台限制在能效核".into(),
+            reason: crate::i18n::tr("混合架构：游戏优先使用性能核，后台限制在能效核").into(),
             partitioned: true,
         }
     } else {
@@ -736,7 +1026,7 @@ fn compute_decision(cores: &[CpuCore], brand: &str, mode: &str) -> Decision {
             kind: "Flat".into(),
             game: None,
             background: Vec::new(),
-            reason: "拓扑无需分区；后台只做优先级/I-O/内存/EcoQoS 让路".into(),
+            reason: crate::i18n::tr("拓扑无需分区；后台只做优先级/I-O/内存/EcoQoS 让路").into(),
             partitioned: false,
         }
     }
@@ -770,7 +1060,7 @@ impl GameBoost {
             active_pid: None,
             active_game: None,
             auto_suppressed: false,
-            decision: Decision { kind: "Unavailable".into(), game: None, background: Vec::new(), reason: "Game Boost 已关闭".into(), partitioned: false },
+            decision: Decision { kind: "Unavailable".into(), game: None, background: Vec::new(), reason: crate::i18n::tr("Game Boost 已关闭").into(), partitioned: false },
             adjustments: 0,
         }
     }
@@ -801,7 +1091,7 @@ impl GameBoost {
         if let Some(prev) = &previous {
             if !prev.applied.same(&current) {
                 self.records.remove(&key);
-                log(&format!("Game Boost：{} 的{}被外部修改，保留当前值。", name, field_label(field)), "warning");
+                log(&if crate::i18n::en() { format!("Game Boost: {} {} was changed externally; keeping the current value.", name, field_label(field)) } else { format!("Game Boost：{} 的{}被外部修改，保留当前值。", name, field_label(field)) }, "warning");
                 return;
             }
         }
@@ -834,13 +1124,14 @@ impl GameBoost {
             }
             Err(e) => {
                 if wanted.is_some() {
-                    log(&format!("Game Boost：{} {} 应用失败：{}", name, field_label(field), e), "warning");
+                    log(&if crate::i18n::en() { format!("Game Boost: failed to apply {} {}: {}", name, field_label(field), e) } else { format!("Game Boost：{} {} 应用失败：{}", name, field_label(field), e) }, "warning");
                 }
             }
         }
     }
 
-    pub fn restore(&mut self, reason: &str, log: &mut dyn FnMut(&str, &str)) {
+    pub fn restore(&mut self, reason: impl AsRef<str>, log: &mut dyn FnMut(&str, &str)) {
+        let reason = reason.as_ref();
         let keys: Vec<(u32, u64, String)> = self.records.keys().cloned().collect();
         for key in keys {
             if let Some(rec) = self.records.get(&key).cloned() {
@@ -854,7 +1145,7 @@ impl GameBoost {
             self.records.remove(&key);
         }
         if self.active_game.is_some() {
-            log(&format!("Game Boost：{reason}，已恢复游戏会话影响。"), "info");
+            log(&(if crate::i18n::en() { format!("Game Boost: {reason}; game-session effects restored.") } else { format!("Game Boost：{reason}，已恢复游戏会话影响。") }), "info");
         }
         self.active_pid = None;
         self.active_game = None;
@@ -882,24 +1173,24 @@ impl GameBoost {
             match detected {
                 None => {
                     if self.active_game.is_some() || !self.records.is_empty() {
-                        self.restore("已关闭", log);
+                        self.restore(crate::i18n::tr("已关闭"), log);
                     }
                     let waiting = auto_enable && !self.auto_suppressed;
                     self.decision = Decision {
                         kind: "Unavailable".into(),
                         game: None,
                         background: Vec::new(),
-                        reason: if waiting { "等待检测到游戏后自动开启".into() } else { "Game Boost 已关闭".into() },
+                        reason: if waiting { crate::i18n::tr("等待检测到游戏后自动开启").into() } else { crate::i18n::tr("Game Boost 已关闭").into() },
                         partitioned: false,
                     };
                     return;
                 }
                 Some(row) => {
                     if let Err(e) = settings.set_values(&[("gameBoostEnabled", json!(true))]) {
-                        self.decision.reason = format!("自动开启失败：{e}");
+                        self.decision.reason = (if crate::i18n::en() { format!("Auto-start failed: {e}") } else { format!("自动开启失败：{e}") });
                         return;
                     }
-                    log(&format!("Game Boost：检测到游戏 {}，已自动开启。", row.name), "info");
+                    log(&if crate::i18n::en() { format!("Game Boost: detected game {}, started automatically.", row.name) } else { format!("Game Boost：检测到游戏 {}，已自动开启。", row.name) }, "info");
                     enabled = true;
                 }
             }
@@ -910,18 +1201,18 @@ impl GameBoost {
         if !fg_is_game {
             self.decision = decision;
             if self.active_game.is_some() {
-                self.restore("游戏已退出或不再在前台", log);
+                self.restore(crate::i18n::tr("游戏已退出或不再在前台"), log);
             }
             return;
         }
         let row = fg_row.unwrap();
         if let Some(pid) = self.active_pid {
             if pid != row.pid {
-                self.restore("切换到另一个游戏", log);
+                self.restore(crate::i18n::tr("切换到另一个游戏"), log);
             }
         }
         if self.active_game.is_none() {
-            log(&format!("Game Boost：识别到前台游戏 {}", row.name), "info");
+            log(&if crate::i18n::en() { format!("Game Boost: foreground game recognized: {}", row.name) } else { format!("Game Boost：识别到前台游戏 {}", row.name) }, "info");
         }
         self.active_pid = Some(row.pid);
         self.active_game = Some(row.name.clone());
@@ -986,9 +1277,9 @@ pub fn list_plans() -> Result<Vec<PowerPlan>, String> {
         .arg("/list")
         .creation_flags(0x0800_0000)
         .output()
-        .map_err(|e| format!("无法运行 powercfg：{e}"))?;
+        .map_err(|e| (if crate::i18n::en() { format!("Cannot run powercfg: {e}") } else { format!("无法运行 powercfg：{e}") }))?;
     if out.status.code() != Some(0) {
-        return Err("powercfg 无法列出电源计划".to_string());
+        return Err(crate::i18n::tr("powercfg 无法列出电源计划").to_string());
     }
     let text = winapi::decode_oem(&out.stdout);
     let mut plans = Vec::new();
@@ -1010,7 +1301,18 @@ pub fn list_plans() -> Result<Vec<PowerPlan>, String> {
             .trim_end_matches(')')
             .trim()
             .to_string();
-        plans.push(PowerPlan { guid: guid.clone(), name: if name.is_empty() { guid } else { name }, active });
+        let display = if guid.eq_ignore_ascii_case("381b4222-f694-41f0-9685-ff5bb260df2e") {
+            crate::i18n::tr("平衡")
+        } else if guid.eq_ignore_ascii_case("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c") {
+            crate::i18n::tr("高性能")
+        } else if guid.eq_ignore_ascii_case("a1841308-3541-4fab-bc81-f71556f20b4a") {
+            crate::i18n::tr("节能")
+        } else if name.is_empty() {
+            guid.clone()
+        } else {
+            name
+        };
+        plans.push(PowerPlan { guid: guid.clone(), name: display, active });
     }
     Ok(plans)
 }
@@ -1020,9 +1322,9 @@ pub fn set_plan(guid: &str) -> Result<(), String> {
         .args(["/setactive", guid])
         .creation_flags(0x0800_0000)
         .output()
-        .map_err(|e| format!("无法运行 powercfg：{e}"))?;
+        .map_err(|e| (if crate::i18n::en() { format!("Cannot run powercfg: {e}") } else { format!("无法运行 powercfg：{e}") }))?;
     if out.status.code() != Some(0) {
-        return Err(format!("切换电源计划失败：{}", winapi::decode_oem(&out.stderr).trim()));
+        return Err(if crate::i18n::en() { format!("Failed to switch power plan: {}", winapi::decode_oem(&out.stderr).trim()) } else { format!("切换电源计划失败：{}", winapi::decode_oem(&out.stderr).trim()) });
     }
     Ok(())
 }
@@ -1037,10 +1339,10 @@ pub fn import_plan(path: &str) -> Result<Option<String>, String> {
         .args(["/import", path])
         .creation_flags(0x0800_0000)
         .output()
-        .map_err(|e| format!("无法运行 powercfg：{e}"))?;
+        .map_err(|e| (if crate::i18n::en() { format!("Cannot run powercfg: {e}") } else { format!("无法运行 powercfg：{e}") }))?;
     if out.status.code() != Some(0) {
         let msg = format!("{} {}", winapi::decode_oem(&out.stdout), winapi::decode_oem(&out.stderr));
-        return Err(format!("导入电源计划失败：{}", msg.trim()));
+        return Err(if crate::i18n::en() { format!("Failed to import power plan: {}", msg.trim()) } else { format!("导入电源计划失败：{}", msg.trim()) });
     }
     let text = format!("{} {}", winapi::decode_oem(&out.stdout), winapi::decode_oem(&out.stderr));
     let mut guid = String::new();
@@ -1058,10 +1360,10 @@ pub fn delete_plan(guid: &str) -> Result<(), String> {
         .args(["/delete", guid])
         .creation_flags(0x0800_0000)
         .output()
-        .map_err(|e| format!("无法运行 powercfg：{e}"))?;
+        .map_err(|e| (if crate::i18n::en() { format!("Cannot run powercfg: {e}") } else { format!("无法运行 powercfg：{e}") }))?;
     if out.status.code() != Some(0) {
         let msg = format!("{} {}", winapi::decode_oem(&out.stdout), winapi::decode_oem(&out.stderr));
-        return Err(format!("删除电源计划失败：{}", msg.trim()));
+        return Err(if crate::i18n::en() { format!("Failed to delete power plan: {}", msg.trim()) } else { format!("删除电源计划失败：{}", msg.trim()) });
     }
     Ok(())
 }
@@ -1154,9 +1456,9 @@ pub fn rename_plan(guid: &str, name: &str, description: &str) -> Result<(), Stri
         .args(["/changename", guid, name, description])
         .creation_flags(0x0800_0000)
         .output()
-        .map_err(|e| format!("无法运行 powercfg：{e}"))?;
+        .map_err(|e| (if crate::i18n::en() { format!("Cannot run powercfg: {e}") } else { format!("无法运行 powercfg：{e}") }))?;
     if out.status.code() != Some(0) {
-        return Err(format!("重命名电源计划失败：{}", winapi::decode_oem(&out.stderr).trim()));
+        return Err(if crate::i18n::en() { format!("Failed to rename power plan: {}", winapi::decode_oem(&out.stderr).trim()) } else { format!("重命名电源计划失败：{}", winapi::decode_oem(&out.stderr).trim()) });
     }
     Ok(())
 }
@@ -1164,14 +1466,14 @@ pub fn rename_plan(guid: &str, name: &str, description: &str) -> Result<(), Stri
 /// Import one of the bundled `.pow` plans; prefers the external `assets\PowerPlans` folder next to
 /// the EXE (so the package can be updated without rebuilding) and falls back to the embedded copy.
 pub fn import_embedded_plan(key: &str) -> Result<Option<String>, String> {
-    let meta = embedded_plan(key).ok_or_else(|| "未知的内置电源计划".to_string())?;
+    let meta = embedded_plan(key).ok_or_else(|| crate::i18n::tr("未知的内置电源计划").to_string())?;
     let external = embedded_plan_dir().map(|d| d.join(meta.file)).filter(|p| p.is_file());
     let (path, temp): (std::path::PathBuf, Option<std::path::PathBuf>) = match external {
         Some(p) => (p, None),
         None => {
-            let bytes = embedded_plan_bytes(meta.key).ok_or_else(|| "内置电源计划文件缺失".to_string())?;
+            let bytes = embedded_plan_bytes(meta.key).ok_or_else(|| crate::i18n::tr("内置电源计划文件缺失").to_string())?;
             let tmp = std::env::temp_dir().join(format!("ygy-embedded-{}.pow", meta.key));
-            std::fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败：{e}"))?;
+            std::fs::write(&tmp, bytes).map_err(|e| (if crate::i18n::en() { format!("Failed to write temporary file: {e}") } else { format!("写入临时文件失败：{e}") }))?;
             (tmp.clone(), Some(tmp))
         }
     };

@@ -4,8 +4,8 @@
 1 ICON "ygy-icon.ico"
 
 1 VERSIONINFO
-FILEVERSION 2,0,5,0
-PRODUCTVERSION 2,0,5,0
+FILEVERSION 2,0,6,0
+PRODUCTVERSION 2,0,6,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "YGY Process Scheduler contributors"
             VALUE "FileDescription", "YGY Process Scheduler"
-            VALUE "FileVersion", "2.0.5"
+            VALUE "FileVersion", "2.0.6"
             VALUE "InternalName", "ygy"
             VALUE "LegalCopyright", "Copyright (c) 2026 YGY Process Scheduler contributors"
             VALUE "OriginalFilename", "ygy.exe"
             VALUE "ProductName", "YGY Process Scheduler"
-            VALUE "ProductVersion", "2.0.5"
+            VALUE "ProductVersion", "2.0.6"
         END
     END
     BLOCK "VarFileInfo"

@@ -211,9 +211,9 @@ fn write_registry(hive: &str, path: &str, name: &str, value: Value, vtype: u32, 
     let key = root(hive)
         .create_subkey_with_flags(path, KEY_SET_VALUE | KEY_WOW64_64KEY)
         .map(|(k, _)| k)
-        .map_err(|e| format!("无法打开注册表键 {path}：{e}"))?;
+        .map_err(|e| (if crate::i18n::en() { format!("Cannot open registry key {path}: {e}") } else { format!("无法打开注册表键 {path}：{e}") }))?;
     let raw = RegValue { bytes: encode(&value, vtype), vtype: vtype_from(vtype) };
-    key.set_raw_value(name, &raw).map_err(|e| format!("写入注册表值失败：{e}"))
+    key.set_raw_value(name, &raw).map_err(|e| (if crate::i18n::en() { format!("Failed to write registry value: {e}") } else { format!("写入注册表值失败：{e}") }))
 }
 
 fn restore_registry(item: &Value) -> Result<(), String> {
@@ -242,7 +242,7 @@ fn run_tool(program: &str, args: &[&str]) -> Result<(i32, String), String> {
         .args(args)
         .creation_flags(0x0800_0000)
         .output()
-        .map_err(|e| format!("无法启动 {program}：{e}"))?;
+        .map_err(|e| (if crate::i18n::en() { format!("Cannot start {program}: {e}") } else { format!("无法启动 {program}：{e}") }))?;
     let mut text = winapi::decode_oem(&out.stdout);
     text.push_str(&winapi::decode_oem(&out.stderr));
     Ok((out.status.code().unwrap_or(-1), text))
@@ -280,11 +280,11 @@ fn power_write(subgroup: &str, guid: &str, value: u32) -> Result<(), String> {
     let text = value.to_string();
     let (c1, o1) = run_tool("powercfg.exe", &["/setacvalueindex", "SCHEME_CURRENT", subgroup, guid, &text])?;
     if c1 != 0 {
-        return Err(format!("powercfg 未能写入电源设置：{}", o1.trim()));
+        return Err(if crate::i18n::en() { format!("powercfg failed to write the power setting: {}", o1.trim()) } else { format!("powercfg 未能写入电源设置：{}", o1.trim()) });
     }
     let (c2, o2) = run_tool("powercfg.exe", &["/setactive", "SCHEME_CURRENT"])?;
     if c2 != 0 {
-        return Err(format!("powercfg 未能激活电源计划：{}", o2.trim()));
+        return Err(if crate::i18n::en() { format!("powercfg failed to activate the power plan: {}", o2.trim()) } else { format!("powercfg 未能激活电源计划：{}", o2.trim()) });
     }
     Ok(())
 }
@@ -373,7 +373,7 @@ fn sysmain_set(start: &str, running: bool) -> Result<(), String> {
     };
     let (code, _out) = run_tool("sc.exe", &["config", "SysMain", "start=", sc_start])?;
     if code != 0 {
-        return Err("Windows 未接受 SysMain 启动配置".to_string());
+        return Err(crate::i18n::tr("Windows 未接受 SysMain 启动配置").to_string());
     }
     let current_running = sysmain_state().map(|(_, r)| r).unwrap_or(false);
     if running {
@@ -417,8 +417,8 @@ pub fn status(name: &str) -> TweakStatus {
     let spec = spec_of(&name);
     let mut st = TweakStatus {
         name: name.clone(),
-        label: spec.label.to_string(),
-        description: spec.desc.to_string(),
+        label: crate::i18n::tr(spec.label),
+        description: crate::i18n::tr(spec.desc),
         enabled: false,
         available: true,
         status_text: String::new(),
@@ -433,14 +433,14 @@ pub fn status(name: &str) -> TweakStatus {
             Some(v) => st.enabled = v >= 100,
             None => {
                 st.available = false;
-                st.error = Some("无法读取当前电源计划".to_string());
+                st.error = Some(crate::i18n::tr("无法读取当前电源计划").to_string());
             }
         },
         "CStates" => match power_read(IDLE_DISABLE) {
             Some(v) => st.enabled = v == 0,
             None => {
                 st.available = false;
-                st.error = Some("无法读取当前电源计划".to_string());
+                st.error = Some(crate::i18n::tr("无法读取当前电源计划").to_string());
             }
         },
         "MemoryIntegrity" => {
@@ -455,7 +455,7 @@ pub fn status(name: &str) -> TweakStatus {
                 }
                 None => {
                     st.available = false;
-                    st.error = Some("Windows 未公开内存完整性状态".to_string());
+                    st.error = Some(crate::i18n::tr("Windows 未公开内存完整性状态").to_string());
                 }
             }
             st.guided = true;
@@ -465,7 +465,7 @@ pub fn status(name: &str) -> TweakStatus {
             st.available = matches!(v, Some(1) | Some(2));
             st.enabled = v == Some(2);
             if st.available {
-                st.status_text = "更改后需要重启 Windows".to_string();
+                st.status_text = crate::i18n::tr("更改后需要重启 Windows").to_string();
             }
         }
         "WindowedOptimizations" => {
@@ -476,7 +476,7 @@ pub fn status(name: &str) -> TweakStatus {
             Some(v) => st.enabled = v != 0,
             None => {
                 st.available = false;
-                st.error = Some("无法读取 USB 电源设置".to_string());
+                st.error = Some(crate::i18n::tr("无法读取 USB 电源设置").to_string());
             }
         },
         "PointerPrecision" => st.enabled = pointer_read(),
@@ -485,7 +485,7 @@ pub fn status(name: &str) -> TweakStatus {
             st.available = !targets.is_empty();
             st.enabled = st.available && targets.iter().all(|t| t.value == 0);
             if !st.available {
-                st.error = Some("未找到支持的以太网驱动属性".to_string());
+                st.error = Some(crate::i18n::tr("未找到支持的以太网驱动属性").to_string());
             }
         }
         "InterruptModeration" => {
@@ -493,7 +493,7 @@ pub fn status(name: &str) -> TweakStatus {
             st.available = !targets.is_empty();
             st.enabled = st.available && targets.iter().all(|t| t.value == 0);
             if !st.available {
-                st.error = Some("未找到网卡中断节流属性".to_string());
+                st.error = Some(crate::i18n::tr("未找到网卡中断节流属性").to_string());
             }
         }
         "GpuMsiMode" => {
@@ -501,7 +501,7 @@ pub fn status(name: &str) -> TweakStatus {
             st.available = !targets.is_empty();
             st.enabled = st.available && targets.iter().all(|t| t.value == 1);
             if !st.available {
-                st.error = Some("未找到支持 MSI 的显卡设备".to_string());
+                st.error = Some(crate::i18n::tr("未找到支持 MSI 的显卡设备").to_string());
             }
         }
         "SysMain" => match sysmain_state() {
@@ -511,7 +511,7 @@ pub fn status(name: &str) -> TweakStatus {
             }
             None => {
                 st.available = false;
-                st.error = Some("无法读取 SysMain 服务状态".to_string());
+                st.error = Some(crate::i18n::tr("无法读取 SysMain 服务状态").to_string());
             }
         },
         "Prefetch" => {
@@ -519,7 +519,7 @@ pub fn status(name: &str) -> TweakStatus {
             st.available = matches!(v, Some(0..=3));
             st.enabled = matches!(v, Some(x) if x != 0);
             if !st.available {
-                st.error = Some("Prefetch 注册表值缺失或无效".to_string());
+                st.error = Some(crate::i18n::tr("Prefetch 注册表值缺失或无效").to_string());
             }
         }
         "PowerThrottling" => {
@@ -530,7 +530,7 @@ pub fn status(name: &str) -> TweakStatus {
             st.available = matches!(&text, Some(t) if !t.trim().is_empty());
             st.enabled = st.available && text.as_deref().map(|t| t.trim().eq_ignore_ascii_case("high")).unwrap_or(false);
             if !st.available {
-                st.error = Some("MMCSS Games 调度类别不存在".to_string());
+                st.error = Some(crate::i18n::tr("MMCSS Games 调度类别不存在").to_string());
             }
         }
         "MenuShowDelay" => {
@@ -541,14 +541,14 @@ pub fn status(name: &str) -> TweakStatus {
                     Ok(n) => n,
                     Err(_) => {
                         st.available = false;
-                        st.error = Some("MenuShowDelay 注册表值无效".to_string());
+                        st.error = Some(crate::i18n::tr("MenuShowDelay 注册表值无效").to_string());
                         return st;
                     }
                 },
                 Some((Value::Number(n), _)) => n.as_i64().unwrap_or(400),
                 Some(_) => {
                     st.available = false;
-                    st.error = Some("MenuShowDelay 注册表值无效".to_string());
+                    st.error = Some(crate::i18n::tr("MenuShowDelay 注册表值无效").to_string());
                     return st;
                 }
             };
@@ -557,24 +557,24 @@ pub fn status(name: &str) -> TweakStatus {
         "BackgroundRecording" => {
             let policy = reg_int("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR");
             if policy == Some(0) {
-                st.status_text = "已被 Windows 策略禁用".to_string();
+                st.status_text = crate::i18n::tr("已被 Windows 策略禁用").to_string();
             } else {
                 let cap = reg_int("HKCU", r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled");
                 let dvr = reg_int("HKCU", r"System\GameConfigStore", "GameDVR_Enabled");
                 let hist = reg_int("HKCU", r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "HistoricalCaptureEnabled");
                 if cap == Some(0) || dvr == Some(0) || hist == Some(0) {
-                    st.status_text = "已禁用".to_string();
+                    st.status_text = crate::i18n::tr("已禁用").to_string();
                 } else if cap == Some(1) && dvr == Some(1) && hist == Some(1) {
-                    st.status_text = "已启用".to_string();
+                    st.status_text = crate::i18n::tr("已启用").to_string();
                 } else {
-                    st.status_text = "未知（请在 Windows 捕获设置中确认）".to_string();
+                    st.status_text = crate::i18n::tr("未知（请在 Windows 捕获设置中确认）").to_string();
                 }
             }
             st.guided = true;
         }
         _ => {
             st.available = false;
-            st.error = Some(format!("未知系统微调：{name}"));
+            st.error = Some((if crate::i18n::en() { format!("Unknown system tweak: {name}") } else { format!("未知系统微调：{name}") }));
         }
     }
     st
@@ -588,26 +588,26 @@ pub fn open_settings(name: &str) -> Result<(), String> {
     let name = canonical(name);
     let spec = spec_of(&name);
     if spec.uri.is_empty() {
-        return Err("此微调没有对应的 Windows 设置页".to_string());
+        return Err(crate::i18n::tr("此微调没有对应的 Windows 设置页").to_string());
     }
     if winapi::shell_open(spec.uri) {
         Ok(())
     } else {
-        Err("Windows 未能打开设置页".to_string())
+        Err(crate::i18n::tr("Windows 未能打开设置页").to_string())
     }
 }
 
 pub fn set_tweak(name: &str, enabled: bool) -> Result<TweakStatus, String> {
     let name = canonical(name);
     if !SPECS.iter().any(|s| s.name == name) {
-        return Err(format!("未知系统微调：{name}"));
+        return Err((if crate::i18n::en() { format!("Unknown system tweak: {name}") } else { format!("未知系统微调：{name}") }));
     }
     if name == "MemoryIntegrity" || name == "BackgroundRecording" {
-        return Err("此项由 Windows 设置管理，请使用“打开 Windows 设置”".to_string());
+        return Err(crate::i18n::tr("此项由 Windows 设置管理，请使用“打开 Windows 设置”").to_string());
     }
     let spec = spec_of(&name);
     if spec.admin && !winapi::is_admin() {
-        return Err("此项需要管理员权限；请以管理员身份运行 YGY".to_string());
+        return Err(crate::i18n::tr("此项需要管理员权限；请以管理员身份运行 YGY").to_string());
     }
     let before = status(&name);
     let mut pending: Vec<Value> = Vec::new();
@@ -615,13 +615,13 @@ pub fn set_tweak(name: &str, enabled: bool) -> Result<TweakStatus, String> {
         match name.as_str() {
             "GameMode" => write_registry("HKCU", GAMEBAR_KEY, "AutoGameModeEnabled", json!(if enabled { 1 } else { 0 }), 4, Some(&mut pending))?,
             "CoreParking" => {
-                let original = power_read(CORE_PARKING).ok_or_else(|| "无法读取核心停泊设置".to_string())?;
+                let original = power_read(CORE_PARKING).ok_or_else(|| crate::i18n::tr("无法读取核心停泊设置").to_string())?;
                 pending.push(json!({"kind": "power", "subgroup": PROCESSOR_SUBGROUP, "guid": CORE_PARKING, "value": original}));
                 let value = if enabled { 100 } else if original < 100 { original } else { 10 };
                 power_write(PROCESSOR_SUBGROUP, CORE_PARKING, value)?;
             }
             "CStates" => {
-                let original = power_read(IDLE_DISABLE).ok_or_else(|| "无法读取 C-States 设置".to_string())?;
+                let original = power_read(IDLE_DISABLE).ok_or_else(|| crate::i18n::tr("无法读取 C-States 设置").to_string())?;
                 pending.push(json!({"kind": "power", "subgroup": PROCESSOR_SUBGROUP, "guid": IDLE_DISABLE, "value": original}));
                 power_write(PROCESSOR_SUBGROUP, IDLE_DISABLE, if enabled { 0 } else { 1 })?;
             }
@@ -638,7 +638,7 @@ pub fn set_tweak(name: &str, enabled: bool) -> Result<TweakStatus, String> {
                 write_registry("HKCU", DIRECTX_PREFS, "DirectXUserGlobalSettings", json!(joined), 1, Some(&mut pending))?;
             }
             "UsbSelectiveSuspend" => {
-                let original = power_read(USB_SELECTIVE_SUSPEND).ok_or_else(|| "无法读取 USB 选择性暂停设置".to_string())?;
+                let original = power_read(USB_SELECTIVE_SUSPEND).ok_or_else(|| crate::i18n::tr("无法读取 USB 选择性暂停设置").to_string())?;
                 pending.push(json!({"kind": "power", "subgroup": USB_SUBGROUP, "guid": USB_SELECTIVE_SUSPEND, "value": original}));
                 power_write(USB_SUBGROUP, USB_SELECTIVE_SUSPEND, if enabled { 1 } else { 0 })?;
             }
@@ -655,7 +655,7 @@ pub fn set_tweak(name: &str, enabled: bool) -> Result<TweakStatus, String> {
                 let mut data = [desired.0, desired.1, desired.2];
                 let ok = unsafe { winapi::SystemParametersInfoW(0x0004, 0, data.as_mut_ptr() as *mut _, 0x02) };
                 if ok == 0 {
-                    return Err("Windows 未能立即应用鼠标参数".to_string());
+                    return Err(crate::i18n::tr("Windows 未能立即应用鼠标参数").to_string());
                 }
             }
             "EthernetPowerSaving" | "InterruptModeration" => {
@@ -666,7 +666,7 @@ pub fn set_tweak(name: &str, enabled: bool) -> Result<TweakStatus, String> {
                 };
                 let targets = adapters(names);
                 if targets.is_empty() {
-                    return Err("未找到支持的网卡驱动属性".to_string());
+                    return Err(crate::i18n::tr("未找到支持的网卡驱动属性").to_string());
                 }
                 for t in targets {
                     let wanted = if enabled { 0 } else { 1 };
@@ -676,14 +676,14 @@ pub fn set_tweak(name: &str, enabled: bool) -> Result<TweakStatus, String> {
             "GpuMsiMode" => {
                 let targets = gpu_targets();
                 if targets.is_empty() {
-                    return Err("未找到支持 MSI 的显卡设备".to_string());
+                    return Err(crate::i18n::tr("未找到支持 MSI 的显卡设备").to_string());
                 }
                 for t in targets {
                     write_registry("HKLM", &t.path, &t.name, json!(if enabled { 1 } else { 0 }), t.vtype, Some(&mut pending))?;
                 }
             }
             "SysMain" => {
-                let (start, running) = sysmain_state().ok_or_else(|| "无法读取 SysMain 服务状态".to_string())?;
+                let (start, running) = sysmain_state().ok_or_else(|| crate::i18n::tr("无法读取 SysMain 服务状态").to_string())?;
                 pending.push(json!({"kind": "service", "name": "SysMain", "state": {"start": start, "running": running}}));
                 sysmain_set(if enabled { "AUTO_START" } else { "DISABLED" }, enabled)?;
             }
@@ -691,7 +691,7 @@ pub fn set_tweak(name: &str, enabled: bool) -> Result<TweakStatus, String> {
             "PowerThrottling" => write_registry("HKLM", POWER_THROTTLING_KEY, "PowerThrottlingOff", json!(if enabled { 1 } else { 0 }), 4, Some(&mut pending))?,
             "HighSchedulingCategory" => write_registry("HKLM", GAMES_KEY, "Scheduling Category", json!(if enabled { "High" } else { "Medium" }), 1, Some(&mut pending))?,
             "MenuShowDelay" => write_registry("HKCU", DESKTOP_KEY, "MenuShowDelay", json!(if enabled { "400" } else { "0" }), 1, Some(&mut pending))?,
-            _ => return Err(format!("未知系统微调：{name}")),
+            _ => return Err((if crate::i18n::en() { format!("Unknown system tweak: {name}") } else { format!("未知系统微调：{name}") })),
         }
         Ok(())
     };
@@ -708,7 +708,7 @@ pub fn set_tweak(name: &str, enabled: bool) -> Result<TweakStatus, String> {
     };
     if !ok {
         rollback(&pending);
-        return Err(after.error.clone().unwrap_or_else(|| "Windows 未确认微调状态".to_string()));
+        return Err(after.error.clone().unwrap_or_else(|| crate::i18n::tr("Windows 未确认微调状态").to_string()));
     }
     let mut history = load_history();
     history.push(json!({
@@ -753,7 +753,7 @@ fn apply_backup(item: &Value) -> Result<(), String> {
             let running = item["state"]["running"].as_bool().unwrap_or(true);
             sysmain_set(start, running)
         }
-        other => Err(format!("不支持的备份类型：{other}")),
+        other => Err((if crate::i18n::en() { format!("Unsupported backup type: {other}") } else { format!("不支持的备份类型：{other}") })),
     }
 }
 
@@ -789,11 +789,11 @@ pub fn restore(entry_id: Option<&str>) -> Result<usize, String> {
         }
     }
     if entry_id.is_some() && !matched_any {
-        return Err("找不到可还原的微调记录".to_string());
+        return Err(crate::i18n::tr("找不到可还原的微调记录").to_string());
     }
     save_history(&history)?;
     if !failures.is_empty() {
-        return Err(format!("以下项目未能还原：{}", failures.join("；")));
+        return Err(if crate::i18n::en() { format!("The following items could not be restored: {}", failures.join("；")) } else { format!("以下项目未能还原：{}", failures.join("；")) });
     }
     Ok(restored)
 }

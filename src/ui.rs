@@ -126,7 +126,8 @@ fn capsule_scroll(ui: &mut Ui, id: &'static str, offset: &mut f32, add: impl FnO
     let painter = ui.painter_at(full);
     painter.rect_filled(bar_rect, Rounding::same(bar_w / 2.0), TRACK);
     let span = (bar_rect.height() - 4.0).max(1.0);
-    let thumb_h = if max_off > 0.5 { (span * (view_h / content_h.max(1.0))).clamp(40.0, span) } else { span };
+    let min_thumb = 40.0_f32.min(span);
+    let thumb_h = if max_off > 0.5 { (span * (view_h / content_h.max(1.0))).clamp(min_thumb, span) } else { span };
     let frac = if max_off > 0.5 { (*offset / max_off).clamp(0.0, 1.0) } else { 0.0 };
     let top = bar_rect.top() + 2.0 + (span - thumb_h) * frac;
     let thumb_rect = Rect::from_min_size(pos2(bar_rect.left() + 1.5, top), vec2(bar_rect.width() - 3.0, thumb_h));
@@ -153,15 +154,15 @@ fn card() -> Frame {
     Frame::none().fill(CARD).rounding(Rounding::same(10.0)).stroke(Stroke::new(1.0, CARD_LINE)).inner_margin(Margin::symmetric(16.0, 12.0))
 }
 
-fn small_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).size(12.0).color(TEXT))
+fn small_button(text: impl AsRef<str>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.as_ref().to_string()).size(12.0).color(TEXT))
         .fill(Color32::from_rgb(0x2c, 0x2c, 0x30))
         .rounding(Rounding::same(14.0))
         .min_size(vec2(64.0, 26.0))
 }
 
-fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).size(12.5).strong().color(Color32::from_rgb(0x10, 0x10, 0x12)))
+fn primary_button(text: impl AsRef<str>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.as_ref().to_string()).size(12.5).strong().color(Color32::from_rgb(0x10, 0x10, 0x12)))
         .fill(Color32::from_rgb(0xee, 0xee, 0xf0))
         .rounding(Rounding::same(15.0))
         .min_size(vec2(92.0, 30.0))
@@ -192,6 +193,8 @@ enum Confirm {
     ApplyLayout { restart: bool },
     ApplyRss { adapter_id: String, name: String, base: i64, max: Option<i64> },
 }
+
+const DEFAULT_MASK_WORD: &str = "默认";
 
 pub struct App {
     tx: Sender<Cmd>,
@@ -267,6 +270,11 @@ pub struct App {
     startup_enabled: bool,
     startup_resume: bool,
     startup_sig: String,
+    close_to_tray: bool,
+    show_tray_icon: bool,
+    lang_pref: String,
+    tray_sig: String,
+    hide_after: u8,
     confirm: Option<Confirm>,
 }
 
@@ -314,6 +322,8 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = Arc::new(Mutex::new(Snapshot::empty()));
         crate::worker::spawn(ctx.clone(), rx, shared.clone());
+        let show_tray = crate::store::Settings::load(crate::store::settings_path()).bool_of("showTrayIcon", true);
+        crate::tray::start(ctx.clone(), tx.clone(), show_tray);
 
         App {
             tx,
@@ -387,6 +397,11 @@ impl App {
             startup_enabled: false,
             startup_resume: false,
             startup_sig: String::new(),
+            close_to_tray: true,
+            show_tray_icon: true,
+            lang_pref: "system".to_string(),
+            tray_sig: String::new(),
+            hide_after: if std::env::args().skip(1).any(|a| a == "--tray" || a == "--minimized") { 2 } else { 0 },
             confirm: None,
         }
     }
@@ -399,11 +414,11 @@ impl App {
         }
     }
 
-    fn page_header(&self, ui: &mut Ui, code: &str, title: &str, copy: &str) {
+    fn page_header(&self, ui: &mut Ui, code: &str, title: impl AsRef<str>, copy: impl AsRef<str>) {
         ui.label(RichText::new(code).size(11.0).strong().color(MUTED));
         ui.add_space(2.0);
-        ui.label(RichText::new(title).size(26.0).strong().color(TEXT));
-        ui.label(RichText::new(copy).size(12.5).color(MUTED));
+        ui.label(RichText::new(title.as_ref()).size(26.0).strong().color(TEXT));
+        ui.label(RichText::new(copy.as_ref()).size(12.5).color(MUTED));
         ui.add_space(6.0);
     }
 
@@ -453,30 +468,30 @@ impl App {
         let top = rect.bottom() - strip;
         let heading = (w / 21.0).clamp(34.0, 58.0).min(h / 7.2);
         painter.text(pos2(rect.left() + gutter, rect.top() + 24.0), Align2::LEFT_CENTER, "YGY / 01", FontId::proportional(11.0), Color32::from_rgb(0xde, 0xde, 0xe3));
-        painter.text(pos2(rect.right() - gutter, rect.top() + 24.0), Align2::RIGHT_CENTER, "本机调度控制台", FontId::proportional(11.0), Color32::from_rgb(0xde, 0xde, 0xe3));
+        painter.text(pos2(rect.right() - gutter, rect.top() + 24.0), Align2::RIGHT_CENTER, crate::i18n::tr("本机调度控制台"), FontId::proportional(11.0), Color32::from_rgb(0xde, 0xde, 0xe3));
 
         let enabled_rules = snap.rules.iter().filter(|r| r.enabled).count();
         let state_text = if snap.running {
-            format!("●  调度运行中 · {} 个进程匹配", snap.matched)
+            if crate::i18n::en() { format!("●  Scheduling · {} processes matched", snap.matched) } else { format!("●  调度运行中 · {} 个进程匹配", snap.matched) }
         } else if snap.tracked > 0 {
-            format!("●  尚有 {} 项待恢复", snap.tracked)
+            if crate::i18n::en() { format!("●  {} item(s) pending restore", snap.tracked) } else { format!("●  尚有 {} 项待恢复", snap.tracked) }
         } else {
-            "●  调度已暂停".to_string()
+            crate::i18n::tr("●  调度已暂停").to_string()
         };
         painter.text(pos2(rect.left() + gutter, top - 55.0 - heading * 1.25), Align2::LEFT_CENTER, state_text, FontId::proportional(12.5), ACCENT);
-        painter.text(pos2(rect.left() + gutter, top - 46.0), Align2::LEFT_BOTTOM, "进程调度", FontId::proportional(heading), TEXT);
-        painter.text(pos2(rect.left() + gutter, top - 20.0), Align2::LEFT_BOTTOM, "为指定应用分配 CPU，未匹配的进程保持原样。", FontId::proportional(13.0), Color32::from_rgb(0xdd, 0xdd, 0xe0));
+        painter.text(pos2(rect.left() + gutter, top - 46.0), Align2::LEFT_BOTTOM, crate::i18n::tr("进程调度"), FontId::proportional(heading), TEXT);
+        painter.text(pos2(rect.left() + gutter, top - 20.0), Align2::LEFT_BOTTOM, crate::i18n::tr("为指定应用分配 CPU，未匹配的进程保持原样。"), FontId::proportional(13.0), Color32::from_rgb(0xdd, 0xdd, 0xe0));
 
         // launch / stop button
         let can_launch = snap.running || snap.tracked > 0 || enabled_rules > 0;
         let (label, fill) = if snap.running {
-            ("■   停止并恢复".to_string(), Color32::from_rgb(0xee, 0xee, 0xf0))
+            (crate::i18n::tr("■   停止并恢复").to_string(), Color32::from_rgb(0xee, 0xee, 0xf0))
         } else if snap.tracked > 0 {
-            ("↻   重试恢复".to_string(), Color32::from_rgb(0xee, 0xee, 0xf0))
+            (crate::i18n::tr("↻   重试恢复").to_string(), Color32::from_rgb(0xee, 0xee, 0xf0))
         } else if can_launch {
-            ("▶   启动调度".to_string(), Color32::from_rgb(0xee, 0xee, 0xf0))
+            (crate::i18n::tr("▶   启动调度").to_string(), Color32::from_rgb(0xee, 0xee, 0xf0))
         } else {
-            ("▶   启动调度".to_string(), Color32::from_rgb(0xb7, 0xb7, 0xbc))
+            (crate::i18n::tr("▶   启动调度").to_string(), Color32::from_rgb(0xb7, 0xb7, 0xbc))
         };
         let btn_rect = Rect::from_min_size(pos2(rect.right() - gutter - 220.0, top - 29.0 - 58.0), vec2(220.0, 58.0));
         let btn = egui::Button::new(RichText::new(label).size(16.0).strong().color(Color32::from_rgb(0x10, 0x10, 0x12)))
@@ -490,7 +505,7 @@ impl App {
 
         // stat strip
         painter.line_segment([pos2(rect.left() + gutter, top), pos2(rect.right() - gutter, top)], Stroke::new(1.0, Color32::from_rgb(0x2c, 0x2c, 0x30)));
-        let captions = ["逻辑 CPU", "当前进程", "已启用规则", "总 CPU 负载"];
+        let captions = [crate::i18n::tr("逻辑 CPU"), crate::i18n::tr("当前进程"), crate::i18n::tr("已启用规则"), crate::i18n::tr("总 CPU 负载")];
         let values = [
             snap.cores.len().to_string(),
             snap.processes.len().to_string(),
@@ -500,7 +515,7 @@ impl App {
         let column = (w - 2.0 * gutter) / 4.0;
         for i in 0..4 {
             let x = rect.left() + gutter + i as f32 * column;
-            painter.text(pos2(x, top + 22.0), Align2::LEFT_CENTER, captions[i], FontId::proportional(11.0), MUTED);
+            painter.text(pos2(x, top + 22.0), Align2::LEFT_CENTER, captions[i].as_str(), FontId::proportional(11.0), MUTED);
             painter.text(pos2(x, top + 52.0), Align2::LEFT_CENTER, &values[i], FontId::proportional(18.0), TEXT);
             if i > 0 {
                 painter.line_segment([pos2(x - 18.0, top + 16.0), pos2(x - 18.0, rect.bottom() - 16.0)], Stroke::new(1.0, Color32::from_rgb(0x2c, 0x2c, 0x30)));
@@ -511,7 +526,7 @@ impl App {
     // ---------------- processes ----------------
 
     fn page_processes(&mut self, ui: &mut Ui, snap: &Snapshot, tx: &Sender<Cmd>) {
-        self.page_header(ui, PAGE_COPY[0].0, PAGE_COPY[0].1, PAGE_COPY[0].2);
+        self.page_header(ui, PAGE_COPY[0].0, crate::i18n::tr(PAGE_COPY[0].1), crate::i18n::tr(PAGE_COPY[0].2));
         let query = self.search.trim().to_lowercase();
         let mut rows: Vec<ProcRow> = snap
             .processes
@@ -535,23 +550,25 @@ impl App {
         }
         let editable = snap.processes.iter().filter(|p| p.editable).count();
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("搜索进程名、PID 或路径").desired_width(220.0));
-            ui.label(RichText::new("筛选").size(12.0).color(MUTED));
-            egui::ComboBox::from_id_source("proc-filter").width(84.0).selected_text(["全部", "可编辑", "前台"][self.proc_filter]).show_ui(ui, |ui| {
-                for (i, v) in ["全部", "可编辑", "前台"].iter().enumerate() {
-                    ui.selectable_value(&mut self.proc_filter, i, *v);
+            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(crate::i18n::tr("搜索进程名、PID 或路径")).desired_width(220.0));
+            ui.label(RichText::new(crate::i18n::tr("筛选")).size(12.0).color(MUTED));
+            let filter_opts = [crate::i18n::tr("全部"), crate::i18n::tr("可编辑"), crate::i18n::tr("前台")];
+            egui::ComboBox::from_id_source("proc-filter").width(84.0).selected_text(filter_opts[self.proc_filter].clone()).show_ui(ui, |ui| {
+                for (i, v) in filter_opts.iter().enumerate() {
+                    ui.selectable_value(&mut self.proc_filter, i, v.as_str());
                 }
             });
-            ui.label(RichText::new("排序").size(12.0).color(MUTED));
-            egui::ComboBox::from_id_source("proc-sort").width(84.0).selected_text(["CPU", "名称", "PID", "内存"][self.proc_sort]).show_ui(ui, |ui| {
-                for (i, v) in ["CPU", "名称", "PID", "内存"].iter().enumerate() {
-                    ui.selectable_value(&mut self.proc_sort, i, *v);
+            ui.label(RichText::new(crate::i18n::tr("排序")).size(12.0).color(MUTED));
+            let sort_opts = [crate::i18n::tr("CPU"), crate::i18n::tr("名称"), crate::i18n::tr("PID"), crate::i18n::tr("内存")];
+            egui::ComboBox::from_id_source("proc-sort").width(84.0).selected_text(sort_opts[self.proc_sort].clone()).show_ui(ui, |ui| {
+                for (i, v) in sort_opts.iter().enumerate() {
+                    ui.selectable_value(&mut self.proc_sort, i, v.as_str());
                 }
             });
-            if ui.add(small_button("重采样")).clicked() {
+            if ui.add(small_button(crate::i18n::tr("重采样"))).clicked() {
                 let _ = tx.send(Cmd::SampleNow);
             }
-            ui.label(RichText::new(format!("共 {} 个 · 可调整 {} · 显示 {}", snap.processes.len(), editable, rows.len())).size(12.0).color(MUTED));
+            ui.label(RichText::new(if crate::i18n::en() { format!("{} total · {} adjustable · {} shown", snap.processes.len(), editable, rows.len()) } else { format!("共 {} 个 · 可调整 {} · 显示 {}", snap.processes.len(), editable, rows.len()) }).size(12.0).color(MUTED));
         });
         ui.add_space(4.0);
 
@@ -569,7 +586,7 @@ impl App {
                 Frame::none().fill(PANEL).rounding(Rounding::same(10.0)).inner_margin(Margin::symmetric(12.0, 7.0)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     egui::Grid::new("proc-head").num_columns(6).spacing([10.0, 4.0]).show(ui, |ui| {
-                        for (t, w) in [("PID", 50.0), ("进程", 190.0), ("CPU", 58.0), ("工作集", 74.0), ("优先级", 66.0), ("效率", 56.0)] {
+                        for (t, w) in [("PID".to_string(), 50.0), (crate::i18n::tr("进程"), 190.0), ("CPU".to_string(), 58.0), (crate::i18n::tr("工作集"), 74.0), (crate::i18n::tr("优先级"), 66.0), (crate::i18n::tr("效率"), 56.0)] {
                             ui.add_sized([w, 18.0], egui::Label::new(RichText::new(t).size(11.0).strong().color(MUTED)));
                         }
                         ui.end_row();
@@ -585,7 +602,7 @@ impl App {
                                 let is_sel = selected == Some((p.pid, p.birth));
                                 let dim = if p.editable { TEXT } else { Color32::from_rgb(0x8a, 0x8a, 0x90) };
                                 ui.add_sized([50.0, 20.0], egui::Label::new(RichText::new(p.pid.to_string()).size(12.0).color(MUTED)));
-                                let name_text = if p.pid == snap.foreground { format!("{} · 前台", p.name) } else { p.name.clone() };
+                                let name_text = if p.pid == snap.foreground { if crate::i18n::en() { format!("{} · foreground", p.name) } else { format!("{} · 前台", p.name) } } else { p.name.clone() };
                                 let resp = ui.add_sized(
                                     [190.0, 20.0],
                                     egui::SelectableLabel::new(is_sel, RichText::new(name_text).size(12.5).color(if is_sel { Color32::from_rgb(0x10, 0x10, 0x12) } else { dim })),
@@ -595,9 +612,9 @@ impl App {
                                 }
                                 ui.add_sized([58.0, 20.0], egui::Label::new(RichText::new(format!("{:.1}%", p.cpu)).size(12.0).color(if p.cpu >= 1.0 { ACCENT } else { dim })));
                                 ui.add_sized([74.0, 20.0], egui::Label::new(RichText::new(format!("{:.0} MB", p.memory_mb)).size(12.0).color(MUTED)));
-                                let pri = if p.priority > 0 { engine::priority_label(p.priority) } else { "—" };
+                                let pri = if p.priority > 0 { engine::priority_label(p.priority) } else { "—".to_string() };
                                 ui.add_sized([66.0, 20.0], egui::Label::new(RichText::new(pri).size(12.0).color(dim)));
-                                let eco_txt = if p.efficiency == 1 { "Eco 开" } else { "—" };
+                                let eco_txt = if p.efficiency == 1 { crate::i18n::tr("Eco 开") } else { "—".to_string() };
                                 ui.add_sized([56.0, 20.0], egui::Label::new(RichText::new(eco_txt).size(12.0).color(if p.efficiency == 1 { Color32::from_rgb(0x8f, 0xd6, 0xb0) } else { MUTED })));
                                 ui.end_row();
                             }
@@ -611,34 +628,40 @@ impl App {
                 capsule_scroll(ui, "proc-side-scroll", &mut off_side, |ui| {
                     card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new("进程详情").size(13.5).strong().color(TEXT));
+                        ui.label(RichText::new(crate::i18n::tr("进程详情")).size(13.5).strong().color(TEXT));
                         match selected_row {
                             None => {
-                                ui.label(RichText::new("从左侧选择一条进程以查看详情并直接调整。").size(12.0).color(MUTED));
+                                ui.label(RichText::new(crate::i18n::tr("从左侧选择一条进程以查看详情并直接调整。")).size(12.0).color(MUTED));
                             }
                             Some(p) => {
                                 ui.label(RichText::new(&p.name).size(14.5).strong().color(TEXT));
                                 let eff = match p.efficiency {
-                                    1 => "节能",
-                                    2 => "关闭节能",
-                                    0 => "系统管理",
-                                    _ => "—",
+                                    1 => crate::i18n::tr("节能"),
+                                    2 => crate::i18n::tr("关闭节能"),
+                                    0 => crate::i18n::tr("系统管理"),
+                                    _ => "—".to_string(),
                                 };
                                 ui.label(
-                                    RichText::new(format!(
-                                        "PID {} · CPU {:.1}%\n工作集 {:.1} MB · 线程 {}\n优先级 {} · 效率 {}",
+                                    RichText::new(if crate::i18n::en() { format!("PID {} · CPU {:.1}%\nWorking set {:.1} MB · Threads {}\nPriority {} · Efficiency {}",
                                         p.pid,
                                         p.cpu,
                                         p.memory_mb,
                                         p.threads,
                                         engine::priority_label(p.priority),
                                         eff
-                                    ))
+                                    ) } else { format!("PID {} · CPU {:.1}%\n工作集 {:.1} MB · 线程 {}\n优先级 {} · 效率 {}",
+                                        p.pid,
+                                        p.cpu,
+                                        p.memory_mb,
+                                        p.threads,
+                                        engine::priority_label(p.priority),
+                                        eff
+                                    ) })
                                     .size(12.0)
                                     .color(MUTED),
                                 );
-                                ui.add(egui::Label::new(RichText::new(if p.path.is_empty() { "路径不可读".to_string() } else { p.path.clone() }).size(11.0).color(MUTED)).wrap());
-                                if ui.add_enabled(p.editable, small_button("从进程建立规则")).clicked() {
+                                ui.add(egui::Label::new(RichText::new(if p.path.is_empty() { crate::i18n::tr("路径不可读").to_string() } else { p.path.clone() }).size(11.0).color(MUTED)).wrap());
+                                if ui.add_enabled(p.editable, small_button(crate::i18n::tr("从进程建立规则"))).clicked() {
                                     open_rule_from = Some(if p.path.is_empty() { p.name.clone() } else { p.path.clone() });
                                 }
                             }
@@ -647,38 +670,38 @@ impl App {
                     ui.add_space(6.0);
                     card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new("直接进程控制").size(13.5).strong().color(TEXT));
-                        ui.label(RichText::new("只修改所选进程；外部改动会被保留。").size(11.0).color(MUTED));
-                        let row = |ui: &mut Ui, label: &str, options: &[&str], idx: &mut usize| {
+                        ui.label(RichText::new(crate::i18n::tr("直接进程控制")).size(13.5).strong().color(TEXT));
+                        ui.label(RichText::new(crate::i18n::tr("只修改所选进程；外部改动会被保留。")).size(11.0).color(MUTED));
+                        let row = |ui: &mut Ui, label: &str, options: &[String], idx: &mut usize| {
                             ui.horizontal(|ui| {
                                 ui.add_sized([74.0, 22.0], egui::Label::new(RichText::new(label).size(12.0).color(MUTED)));
-                                egui::ComboBox::from_id_source(format!("dp-{label}")).width(180.0).selected_text(options[*idx]).show_ui(ui, |ui| {
+                                egui::ComboBox::from_id_source(format!("dp-{label}")).width(180.0).selected_text(options[*idx].clone()).show_ui(ui, |ui| {
                                     for (i, v) in options.iter().enumerate() {
-                                        ui.selectable_value(idx, i, *v);
+                                        ui.selectable_value(idx, i, v.clone());
                                     }
                                 });
                             });
                         };
-                        let pri_opts: Vec<&str> = std::iter::once("不改").chain(PRIORITIES.iter().map(|(l, _)| *l)).collect();
-                        row(ui, "优先级", &pri_opts, &mut self.dp_priority);
-                        let mem_opts: Vec<&str> = std::iter::once("不改").chain(MEMORY_PRIORITIES.iter().skip(1).map(|(_, l)| *l)).collect();
-                        row(ui, "内存优先级", &mem_opts, &mut self.dp_mem);
-                        let io_opts: Vec<&str> = std::iter::once("不改").chain(IO_PRIORITIES.iter().skip(1).map(|(_, l)| *l)).collect();
-                        row(ui, "I/O 优先级", &io_opts, &mut self.dp_io);
-                        let eff_opts: Vec<&str> = std::iter::once("不改").chain(EFFICIENCY_MODES.iter().skip(1).map(|(_, l)| *l)).collect();
-                        row(ui, "效率模式", &eff_opts, &mut self.dp_eff);
-                        let cpu_opts: Vec<&str> = CPU_KINDS.iter().map(|(_, l)| *l).collect();
-                        row(ui, "CPU 策略", &cpu_opts, &mut self.dp_cpu);
-                        let assign_opts: Vec<&str> = ASSIGNMENTS.iter().map(|(_, l)| *l).collect();
-                        row(ui, "CPU 分配", &assign_opts, &mut self.dp_assign);
+                        let pri_opts: Vec<String> = std::iter::once(crate::i18n::tr("不改")).chain(PRIORITIES.iter().map(|(_, v)| engine::priority_label(*v))).collect();
+                        row(ui, &crate::i18n::tr("优先级"), &pri_opts, &mut self.dp_priority);
+                        let mem_opts: Vec<String> = std::iter::once(crate::i18n::tr("不改")).chain(MEMORY_PRIORITIES.iter().skip(1).map(|(_, l)| crate::i18n::tr(l))).collect();
+                        row(ui, &crate::i18n::tr("内存优先级"), &mem_opts, &mut self.dp_mem);
+                        let io_opts: Vec<String> = std::iter::once(crate::i18n::tr("不改")).chain(IO_PRIORITIES.iter().skip(1).map(|(_, l)| crate::i18n::tr(l))).collect();
+                        row(ui, &crate::i18n::tr("I/O 优先级"), &io_opts, &mut self.dp_io);
+                        let eff_opts: Vec<String> = std::iter::once(crate::i18n::tr("不改")).chain(EFFICIENCY_MODES.iter().skip(1).map(|(_, l)| crate::i18n::tr(l))).collect();
+                        row(ui, &crate::i18n::tr("效率模式"), &eff_opts, &mut self.dp_eff);
+                        let cpu_opts: Vec<String> = CPU_KINDS.iter().map(|(_, l)| crate::i18n::tr(l)).collect();
+                        row(ui, &crate::i18n::tr("CPU 策略"), &cpu_opts, &mut self.dp_cpu);
+                        let assign_opts: Vec<String> = ASSIGNMENTS.iter().map(|(_, l)| crate::i18n::tr(l)).collect();
+                        row(ui, &crate::i18n::tr("CPU 分配"), &assign_opts, &mut self.dp_assign);
                         ui.horizontal(|ui| {
-                            ui.add_sized([74.0, 22.0], egui::Label::new(RichText::new("核心/掩码").size(12.0).color(MUTED)));
-                            ui.add(egui::TextEdit::singleline(&mut self.dp_selection).hint_text("G0:0,G0:1 / G0:L0 / 掩码名").desired_width(180.0));
+                            ui.add_sized([74.0, 22.0], egui::Label::new(RichText::new(crate::i18n::tr("核心/掩码")).size(12.0).color(MUTED)));
+                            ui.add(egui::TextEdit::singleline(&mut self.dp_selection).hint_text(crate::i18n::tr("G0:0,G0:1 / G0:L0 / 掩码名")).desired_width(180.0));
                         });
                         ui.add_space(4.0);
                         let can_apply = selected_row.map(|p| p.editable).unwrap_or(false);
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(can_apply, primary_button("应用到进程")).clicked() {
+                            if ui.add_enabled(can_apply, primary_button(crate::i18n::tr("应用到进程"))).clicked() {
                                 if let Some(p) = selected_row {
                                     side_action = Some(Cmd::ApplyProcess {
                                         pid: p.pid,
@@ -694,14 +717,14 @@ impl App {
                                     });
                                 }
                             }
-                            if ui.add_enabled(can_apply && snap.direct_count > 0, small_button("撤销上次")).clicked() {
+                            if ui.add_enabled(can_apply && snap.direct_count > 0, small_button(crate::i18n::tr("撤销上次"))).clicked() {
                                 if let Some(p) = selected_row {
                                     side_action = Some(Cmd::UndoProcess { pid: p.pid, birth: p.birth });
                                 }
                             }
                         });
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(can_apply, small_button("存为规则")).clicked() {
+                            if ui.add_enabled(can_apply, small_button(crate::i18n::tr("存为规则"))).clicked() {
                                 if let Some(p) = selected_row {
                                     let rule = Rule {
                                         target: if p.path.is_empty() { p.name.clone() } else { p.path.clone() },
@@ -723,12 +746,12 @@ impl App {
                                             side_action = Some(Cmd::AddRule(rule));
                                         }
                                         Err(e) => {
-                                            self.rule_error = format!("无法保存为规则：{}", e);
+                                            self.rule_error = if crate::i18n::en() { format!("Cannot save as rule: {}", e) } else { format!("无法保存为规则：{}", e) };
                                         }
                                     }
                                 }
                             }
-                            ui.label(RichText::new("保存为“始终”规则，作用于同名进程。").size(11.0).color(MUTED));
+                            ui.label(RichText::new(crate::i18n::tr("保存为“始终”规则，作用于同名进程。")).size(11.0).color(MUTED));
                         });
                         if !self.rule_error.is_empty() {
                             ui.label(RichText::new(&self.rule_error).size(11.5).color(WARN));
@@ -754,7 +777,7 @@ impl App {
     // ---------------- CPU masks ----------------
 
     fn page_masks(&mut self, ui: &mut Ui, snap: &Snapshot, tx: &Sender<Cmd>) {
-        self.page_header(ui, PAGE_COPY[1].0, PAGE_COPY[1].1, PAGE_COPY[1].2);
+        self.page_header(ui, PAGE_COPY[1].0, crate::i18n::tr(PAGE_COPY[1].1), crate::i18n::tr(PAGE_COPY[1].2));
         let tx2 = tx.clone();
         let mut goto_rule: Option<String> = None;
         let mut pending_cmd: Option<Cmd> = None;
@@ -770,10 +793,10 @@ impl App {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("CPU Sets · 按缓存域与性能等级显示").size(14.0).strong().color(TEXT));
-                    ui.label(RichText::new(format!("已选 {} / {} 个 · 点击行切换选择", selected.len(), available.len())).size(12.0).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("CPU Sets · 按缓存域与性能等级显示")).size(14.0).strong().color(TEXT));
+                    ui.label(RichText::new(if crate::i18n::en() { format!("{} / {} selected · click a row to toggle", selected.len(), available.len()) } else { format!("已选 {} / {} 个 · 点击行切换选择", selected.len(), available.len()) }).size(12.0).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add_enabled(!selected.is_empty(), primary_button("用于新建规则")).clicked() {
+                        if ui.add_enabled(!selected.is_empty(), primary_button(crate::i18n::tr("用于新建规则"))).clicked() {
                             let mut tokens: Vec<String> = selected.iter().cloned().collect();
                             tokens.sort();
                             goto_rule = Some(tokens.join(","));
@@ -781,7 +804,7 @@ impl App {
                     });
                 });
                 ui.horizontal(|ui| {
-                    if ui.add(small_button("最高性能等级")).clicked() {
+                    if ui.add(small_button(crate::i18n::tr("最高性能等级"))).clicked() {
                         let levels: HashSet<u8> = available.iter().map(|c| c.efficiency).collect();
                         if let Some(max) = levels.iter().max() {
                             selected.clear();
@@ -792,7 +815,7 @@ impl App {
                             }
                         }
                     }
-                    if ui.add(small_button("最低性能等级")).clicked() {
+                    if ui.add(small_button(crate::i18n::tr("最低性能等级"))).clicked() {
                         let levels: HashSet<u8> = available.iter().map(|c| c.efficiency).collect();
                         if let Some(min) = levels.iter().min() {
                             selected.clear();
@@ -803,17 +826,17 @@ impl App {
                             }
                         }
                     }
-                    if ui.add(small_button("清空选择")).clicked() {
+                    if ui.add(small_button(crate::i18n::tr("清空选择"))).clicked() {
                         selected.clear();
                     }
-                    ui.label(RichText::new("缓存域不代表 CCD 编号，不能据此识别 3D V-Cache。").size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("缓存域不代表 CCD 编号，不能据此识别 3D V-Cache。")).size(11.5).color(MUTED));
                 });
                 if !snap.topology_error.is_empty() {
                     ui.label(RichText::new(&snap.topology_error).size(12.0).color(WARN));
                 }
                 ui.add_space(4.0);
                 egui::Grid::new("cpu-grid").num_columns(6).spacing([12.0, 3.0]).show(ui, |ui| {
-                    for (t, w) in [("逻辑 CPU", 90.0), ("物理核心", 76.0), ("缓存域", 84.0), ("性能等级", 76.0), ("CPU Set ID", 84.0), ("可选", 50.0)] {
+                    for (t, w) in [(crate::i18n::tr("逻辑 CPU"), 90.0), (crate::i18n::tr("物理核心"), 76.0), (crate::i18n::tr("缓存域"), 84.0), (crate::i18n::tr("性能等级"), 76.0), ("CPU Set ID".to_string(), 84.0), (crate::i18n::tr("可选"), 50.0)] {
                         ui.add_sized([w, 18.0], egui::Label::new(RichText::new(t).size(11.0).strong().color(MUTED)));
                     }
                     ui.end_row();
@@ -825,9 +848,9 @@ impl App {
                         let row_click = ui.add_enabled(avail, egui::SelectableLabel::new(on, RichText::new(&token).size(12.0).color(fg))).clicked();
                         ui.add_sized([76.0, 20.0], egui::Label::new(RichText::new(format!("C{}", c.core)).size(12.0).color(if on { TEXT } else { MUTED })));
                         ui.add_sized([84.0, 20.0], egui::Label::new(RichText::new(c.cache_token()).size(12.0).color(if on { TEXT } else { MUTED })));
-                        ui.add_sized([76.0, 20.0], egui::Label::new(RichText::new(format!("等级 {}", c.efficiency)).size(12.0).color(if on { TEXT } else { MUTED })));
+                        ui.add_sized([76.0, 20.0], egui::Label::new(RichText::new(if crate::i18n::en() { format!("Class {}", c.efficiency) } else { format!("等级 {}", c.efficiency) }).size(12.0).color(if on { TEXT } else { MUTED })));
                         ui.add_sized([84.0, 20.0], egui::Label::new(RichText::new(c.id.to_string()).size(12.0).color(if on { TEXT } else { MUTED })));
-                        ui.add_sized([50.0, 20.0], egui::Label::new(RichText::new(if avail { "是" } else { "否" }).size(12.0).color(if avail { DOT_ON } else { Color32::from_rgb(0x66, 0x66, 0x6d) })));
+                        ui.add_sized([50.0, 20.0], egui::Label::new(RichText::new(if avail { crate::i18n::tr("是") } else { crate::i18n::tr("否") }).size(12.0).color(if avail { DOT_ON } else { Color32::from_rgb(0x66, 0x66, 0x6d) })));
                         if row_click {
                             if on {
                                 selected.remove(&token);
@@ -842,27 +865,27 @@ impl App {
             ui.add_space(8.0);
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("可复用命名核心掩码").size(14.0).strong().color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("可复用命名核心掩码")).size(14.0).strong().color(TEXT));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("名称").size(12.0).color(MUTED));
-                    ui.add(egui::TextEdit::singleline(mask_name).hint_text("1–80 字符").desired_width(180.0));
-                    ui.label(RichText::new("说明").size(12.0).color(MUTED));
-                    ui.add(egui::TextEdit::singleline(mask_desc).hint_text("可选").desired_width(240.0));
+                    ui.label(RichText::new(crate::i18n::tr("名称")).size(12.0).color(MUTED));
+                    ui.add(egui::TextEdit::singleline(mask_name).hint_text(crate::i18n::tr("1–80 字符")).desired_width(180.0));
+                    ui.label(RichText::new(crate::i18n::tr("说明")).size(12.0).color(MUTED));
+                    ui.add(egui::TextEdit::singleline(mask_desc).hint_text(crate::i18n::tr("可选")).desired_width(240.0));
                     let can_save = !selected.is_empty() && !mask_name.trim().is_empty();
-                    if ui.add_enabled(can_save, primary_button("保存当前勾选")).clicked() {
+                    if ui.add_enabled(can_save, primary_button(crate::i18n::tr("保存当前勾选"))).clicked() {
                         let mut tokens: Vec<String> = selected.iter().cloned().collect();
                         tokens.sort();
                         pending_cmd = Some(Cmd::SaveMask { name: mask_name.trim().to_string(), description: mask_desc.trim().to_string(), tokens });
                         mask_name.clear();
                         mask_desc.clear();
                     }
-                    if ui.add(small_button("刷新")).clicked() {
+                    if ui.add(small_button(crate::i18n::tr("刷新"))).clicked() {
                         pending_cmd = Some(Cmd::RefreshMasks);
                     }
                 });
                 ui.add_space(4.0);
                 egui::Grid::new("mask-rows").num_columns(5).spacing([12.0, 5.0]).show(ui, |ui| {
-                    for (t, w) in [("名称", 150.0), ("核心数", 56.0), ("状态", 66.0), ("选择", 300.0), ("操作", 260.0)] {
+                    for (t, w) in [(crate::i18n::tr("名称"), 150.0), (crate::i18n::tr("核心数"), 56.0), (crate::i18n::tr("状态"), 66.0), (crate::i18n::tr("选择"), 300.0), (crate::i18n::tr("操作"), 260.0)] {
                         ui.add_sized([w, 18.0], egui::Label::new(RichText::new(t).size(11.0).strong().color(MUTED)));
                     }
                     ui.end_row();
@@ -875,42 +898,42 @@ impl App {
                         if resp.clicked() {
                             *highlight = Some(m.id.clone());
                         }
-                        ui.add_sized([56.0, 20.0], egui::Label::new(RichText::new(format!("{} 个", m.tokens.len())).size(12.0).color(MUTED)));
+                        ui.add_sized([56.0, 20.0], egui::Label::new(RichText::new(if crate::i18n::en() { format!("{}", m.tokens.len()) } else { format!("{} 个", m.tokens.len()) }).size(12.0).color(MUTED)));
                         let state = if m.needs_review {
-                            "需复核"
+                            crate::i18n::tr("需复核")
                         } else if m.is_default {
-                            "默认"
+                            crate::i18n::tr("默认")
                         } else if m.is_enabled {
-                            "启用"
+                            crate::i18n::tr("启用")
                         } else {
-                            "停用"
+                            crate::i18n::tr("停用")
                         };
                         ui.add_sized([66.0, 20.0], egui::Label::new(RichText::new(state).size(12.0).color(if m.is_default { DOT_ON } else if m.needs_review { WARN } else { MUTED })));
                         ui.add_sized([300.0, 20.0], egui::Label::new(RichText::new(m.tokens.join(",")).size(11.5).color(MUTED)).truncate());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let picked = *highlight == Some(m.id.clone());
-                            if ui.add_enabled(picked, small_button("载入")).clicked() {
+                            if ui.add_enabled(picked, small_button(crate::i18n::tr("载入"))).clicked() {
                                 selected.clear();
                                 for t in &m.tokens {
                                     selected.insert(t.clone());
                                 }
                             }
-                            if !m.is_default && ui.add_enabled(picked, small_button("设为默认")).clicked() {
+                            if !m.is_default && ui.add_enabled(picked, small_button(crate::i18n::tr("设为默认"))).clicked() {
                                 pending_cmd = Some(Cmd::SetDefaultMask(m.id.clone()));
                             }
-                            if ui.add_enabled(picked, small_button("复制")).clicked() {
+                            if ui.add_enabled(picked, small_button(crate::i18n::tr("复制"))).clicked() {
                                 pending_cmd = Some(Cmd::DuplicateMask(m.id.clone()));
                             }
                             let protected = m.name.eq_ignore_ascii_case("All Cores") || m.is_default;
-                            if ui.add_enabled(picked && !protected, small_button("删除")).clicked() {
+                            if ui.add_enabled(picked && !protected, small_button(crate::i18n::tr("删除"))).clicked() {
                                 pending_confirm = Some(Confirm::DeleteMask { id: m.id.clone(), name: m.name.clone() });
                             }
                         });
                         ui.end_row();
                     }
                 });
-                ui.label(RichText::new("拓扑变化后自动标记“需复核”；All Cores 为不可删除的默认回退掩码。").size(11.5).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("拓扑变化后自动标记“需复核”；All Cores 为不可删除的默认回退掩码。")).size(11.5).color(MUTED));
             });
         });
         let _ = &tx2;
@@ -998,7 +1021,7 @@ impl App {
     }
 
     fn page_rules(&mut self, ui: &mut Ui, snap: &Snapshot, tx: &Sender<Cmd>) {
-        self.page_header(ui, PAGE_COPY[2].0, PAGE_COPY[2].1, PAGE_COPY[2].2);
+        self.page_header(ui, PAGE_COPY[2].0, crate::i18n::tr(PAGE_COPY[2].1), crate::i18n::tr(PAGE_COPY[2].2));
         let tx2 = tx.clone();
         if let Some(sel) = self.rule_selected {
             if sel >= snap.rules.len() {
@@ -1029,8 +1052,8 @@ impl App {
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("应用规则").size(14.0).strong().color(TEXT));
-                        if ui.add_enabled(selected.is_some(), small_button("编辑选中")).clicked() {
+                        ui.label(RichText::new(crate::i18n::tr("应用规则")).size(14.0).strong().color(TEXT));
+                        if ui.add_enabled(selected.is_some(), small_button(crate::i18n::tr("编辑选中"))).clicked() {
                             if let Some(i) = selected {
                                 if let Some(r) = snap.rules.get(i) {
                                     let r = r.clone();
@@ -1039,26 +1062,26 @@ impl App {
                                 }
                             }
                         }
-                        if ui.add_enabled(selected.is_some(), small_button("删除选中")).clicked() {
+                        if ui.add_enabled(selected.is_some(), small_button(crate::i18n::tr("删除选中"))).clicked() {
                             if let Some(i) = selected {
                                 if snap.rules.get(i).is_some() {
                                     delete_req = Some(i);
                                 }
                             }
                         }
-                        if ui.add(small_button("重载规则")).clicked() {
+                        if ui.add(small_button(crate::i18n::tr("重载规则"))).clicked() {
                             let _ = tx2.send(Cmd::ReloadRules);
                         }
-                        if ui.add_enabled(snap.running || snap.tracked > 0 || snap.rules.iter().any(|r| r.enabled), small_button(if snap.running { "暂停调度" } else { "启动调度" })).clicked() {
+                        if ui.add_enabled(snap.running || snap.tracked > 0 || snap.rules.iter().any(|r| r.enabled), small_button(if snap.running { crate::i18n::tr("暂停调度") } else { crate::i18n::tr("启动调度") })).clicked() {
                             let _ = tx2.send(Cmd::ToggleRunning);
                         }
-                        if ui.add(small_button("立即应用")).clicked() {
+                        if ui.add(small_button(crate::i18n::tr("立即应用"))).clicked() {
                             let _ = tx2.send(Cmd::ApplyRulesNow);
                         }
                     });
                     let hint = match &snap.rules_error {
-                        Some(e) => format!("{} 条规则 · {}", snap.rules.len(), e),
-                        None => format!("{} 条规则 · 完整路径优先于文件名 · 运行中匹配 {} 个进程", snap.rules.len(), snap.matched),
+                        Some(e) => if crate::i18n::en() { format!("{} rule(s) · {}", snap.rules.len(), e) } else { format!("{} 条规则 · {}", snap.rules.len(), e) },
+                        None => if crate::i18n::en() { format!("{} rule(s) · full path beats file name · {} processes matched at runtime", snap.rules.len(), snap.matched) } else { format!("{} 条规则 · 完整路径优先于文件名 · 运行中匹配 {} 个进程", snap.rules.len(), snap.matched) },
                     };
                     ui.label(RichText::new(hint).size(11.5).color(if snap.rules_error.is_some() { WARN } else { MUTED }));
                 });
@@ -1069,15 +1092,15 @@ impl App {
                         ui.set_width(ui.available_width());
                         egui::Grid::new("rule-rows").num_columns(9).spacing([10.0, 4.0]).show(ui, |ui| {
                             for (t, w) in [
-                                ("目标", 170.0),
-                                ("时机", 46.0),
-                                ("优先级", 62.0),
-                                ("CPU 策略", 92.0),
-                                ("选择", 100.0),
-                                ("效率", 76.0),
-                                ("防睡眠", 46.0),
-                                ("状态", 42.0),
-                                ("操作", 50.0),
+                                (crate::i18n::tr("目标"), 170.0),
+                                (crate::i18n::tr("时机"), 46.0),
+                                (crate::i18n::tr("优先级"), 62.0),
+                                (crate::i18n::tr("CPU 策略"), 92.0),
+                                (crate::i18n::tr("选择"), 100.0),
+                                (crate::i18n::tr("效率"), 76.0),
+                                (crate::i18n::tr("防睡眠"), 46.0),
+                                (crate::i18n::tr("状态"), 42.0),
+                                (crate::i18n::tr("操作"), 50.0),
                             ] {
                                 ui.add_sized([w, 18.0], egui::Label::new(RichText::new(t).size(11.0).strong().color(MUTED)));
                             }
@@ -1089,25 +1112,25 @@ impl App {
                                 if resp.clicked() {
                                     row_clicked = Some(i);
                                 }
-                                let scope_label = SCOPES.iter().find(|(k, _)| *k == r.scope).map(|(_, l)| *l).unwrap_or("—");
+                                let scope_label = SCOPES.iter().find(|(k, _)| *k == r.scope).map(|(_, l)| crate::i18n::tr(*l)).unwrap_or_else(|| "—".to_string());
                                 ui.add_sized([46.0, 20.0], egui::Label::new(RichText::new(scope_label).size(12.0).color(MUTED)));
-                                let pri_label = if r.priority == "keep" { "不改".to_string() } else { PRIORITIES.iter().find(|(k, _)| *k == r.priority).map(|(_, l)| l.to_string()).unwrap_or_else(|| "—".into()) };
+                                let pri_label = if r.priority == "keep" { crate::i18n::tr("不改") } else { PRIORITIES.iter().position(|(k, _)| *k == r.priority).map(|i| prio_label(i + 1)).unwrap_or_else(|| "—".to_string()) };
                                 ui.add_sized([62.0, 20.0], egui::Label::new(RichText::new(pri_label).size(12.0).color(TEXT)));
-                                let cpu_label = CPU_KINDS.iter().find(|(k, _)| *k == r.cpu).map(|(_, l)| *l).unwrap_or("—");
+                                let cpu_label = CPU_KINDS.iter().find(|(k, _)| *k == r.cpu).map(|(_, l)| crate::i18n::tr(*l)).unwrap_or_else(|| "—".to_string());
                                 ui.add_sized([92.0, 20.0], egui::Label::new(RichText::new(cpu_label).size(12.0).color(TEXT)));
                                 ui.add_sized([100.0, 20.0], egui::Label::new(RichText::new(if r.selection.is_empty() { "—".into() } else { r.selection.clone() }).size(12.0).color(MUTED)).truncate());
-                                let eff_label = EFFICIENCY_MODES.iter().find(|(k, _)| *k == r.efficiency).map(|(_, l)| *l).unwrap_or("—");
+                                let eff_label = EFFICIENCY_MODES.iter().find(|(k, _)| *k == r.efficiency).map(|(_, l)| crate::i18n::tr(*l)).unwrap_or_else(|| "—".to_string());
                                 ui.add_sized([76.0, 20.0], egui::Label::new(RichText::new(eff_label).size(12.0).color(MUTED)));
-                                ui.add_sized([46.0, 20.0], egui::Label::new(RichText::new(if r.prevent_sleep { "是" } else { "—" }).size(12.0).color(MUTED)));
-                                ui.add_sized([42.0, 20.0], egui::Label::new(RichText::new(if r.enabled { "启用" } else { "停用" }).size(12.0).color(if r.enabled { DOT_ON } else { MUTED })));
-                                if ui.add(small_button("删除")).clicked() {
+                                ui.add_sized([46.0, 20.0], egui::Label::new(RichText::new(if r.prevent_sleep { crate::i18n::tr("是") } else { "—".to_string() }).size(12.0).color(MUTED)));
+                                ui.add_sized([42.0, 20.0], egui::Label::new(RichText::new(if r.enabled { crate::i18n::tr("启用") } else { crate::i18n::tr("停用") }).size(12.0).color(if r.enabled { DOT_ON } else { MUTED })));
+                                if ui.add(small_button(crate::i18n::tr("删除"))).clicked() {
                                     delete_req = Some(i);
                                 }
                                 ui.end_row();
                             }
                         });
                         if snap.rules.is_empty() {
-                            ui.label(RichText::new("尚未添加规则。右侧填写目标程序并保存规则。").size(12.0).color(MUTED));
+                            ui.label(RichText::new(crate::i18n::tr("尚未添加规则。右侧填写目标程序并保存规则。")).size(12.0).color(MUTED));
                         }
                     });
                 });
@@ -1118,82 +1141,82 @@ impl App {
                     card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(if editing.is_some() { "编辑规则" } else { "新建规则" }).size(14.0).strong().color(TEXT));
+                            ui.label(RichText::new(if editing.is_some() { crate::i18n::tr("编辑规则") } else { crate::i18n::tr("新建规则") }).size(14.0).strong().color(TEXT));
                             if editing.is_some() {
-                                ui.label(RichText::new("修改后点击保存").size(11.5).color(ACCENT));
+                                ui.label(RichText::new(crate::i18n::tr("修改后点击保存")).size(11.5).color(ACCENT));
                             }
                         });
                         egui::Grid::new("rule-form").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
-                            ui.label(RichText::new("目标 EXE").size(12.0).color(MUTED));
+                            ui.label(RichText::new(crate::i18n::tr("目标 EXE")).size(12.0).color(MUTED));
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.rule_target).hint_text("game.exe 或完整路径").desired_width(180.0));
-                                if ui.add(small_button("浏览")).clicked() {
-                                    browse_target = winapi::pick_file("选择目标程序", &[("Windows 程序", "*.exe"), ("所有文件", "*.*")], Some("exe"));
+                                ui.add(egui::TextEdit::singleline(&mut self.rule_target).hint_text(crate::i18n::tr("game.exe 或完整路径")).desired_width(180.0));
+                                if ui.add(small_button(crate::i18n::tr("浏览"))).clicked() {
+                                    browse_target = winapi::pick_file(crate::i18n::tr("选择目标程序"), &[(crate::i18n::tr("Windows 程序"), "*.exe"), (crate::i18n::tr("所有文件"), "*.*")], Some("exe"));
                                 }
                             });
                             ui.end_row();
-                            ui.label(RichText::new("应用时机").size(12.0).color(MUTED));
-                            egui::ComboBox::from_id_source("rule-scope").width(200.0).selected_text(SCOPES[self.rule_scope].1).show_ui(ui, |ui| {
+                            ui.label(RichText::new(crate::i18n::tr("应用时机")).size(12.0).color(MUTED));
+                            egui::ComboBox::from_id_source("rule-scope").width(200.0).selected_text(crate::i18n::tr(SCOPES[self.rule_scope].1)).show_ui(ui, |ui| {
                                 for (i, (_, label)) in SCOPES.iter().enumerate() {
-                                    ui.selectable_value(&mut self.rule_scope, i, *label);
+                                    ui.selectable_value(&mut self.rule_scope, i, crate::i18n::tr(*label));
                                 }
                             });
                             ui.end_row();
-                            ui.label(RichText::new("优先级").size(12.0).color(MUTED));
+                            ui.label(RichText::new(crate::i18n::tr("优先级")).size(12.0).color(MUTED));
                             egui::ComboBox::from_id_source("rule-priority").width(200.0).selected_text(prio_label(self.rule_priority)).show_ui(ui, |ui| {
-                                for (i, (label, _)) in PRIORITIES.iter().enumerate() {
-                                    ui.selectable_value(&mut self.rule_priority, i + 1, *label);
+                                for i in 0..PRIORITIES.len() {
+                                    ui.selectable_value(&mut self.rule_priority, i + 1, prio_label(i + 1));
                                 }
-                                ui.selectable_value(&mut self.rule_priority, 0, "不改");
+                                ui.selectable_value(&mut self.rule_priority, 0, crate::i18n::tr("不改"));
                             });
                             ui.end_row();
-                            ui.label(RichText::new("内存优先级").size(12.0).color(MUTED));
-                            egui::ComboBox::from_id_source("rule-mem").width(200.0).selected_text(MEMORY_PRIORITIES[self.rule_mem].1).show_ui(ui, |ui| {
+                            ui.label(RichText::new(crate::i18n::tr("内存优先级")).size(12.0).color(MUTED));
+                            egui::ComboBox::from_id_source("rule-mem").width(200.0).selected_text(crate::i18n::tr(MEMORY_PRIORITIES[self.rule_mem].1)).show_ui(ui, |ui| {
                                 for (i, (_, label)) in MEMORY_PRIORITIES.iter().enumerate() {
-                                    ui.selectable_value(&mut self.rule_mem, i, *label);
+                                    ui.selectable_value(&mut self.rule_mem, i, crate::i18n::tr(*label));
                                 }
                             });
                             ui.end_row();
-                            ui.label(RichText::new("I/O 优先级").size(12.0).color(MUTED));
-                            egui::ComboBox::from_id_source("rule-io").width(200.0).selected_text(IO_PRIORITIES[self.rule_io].1).show_ui(ui, |ui| {
+                            ui.label(RichText::new(crate::i18n::tr("I/O 优先级")).size(12.0).color(MUTED));
+                            egui::ComboBox::from_id_source("rule-io").width(200.0).selected_text(crate::i18n::tr(IO_PRIORITIES[self.rule_io].1)).show_ui(ui, |ui| {
                                 for (i, (_, label)) in IO_PRIORITIES.iter().enumerate() {
-                                    ui.selectable_value(&mut self.rule_io, i, *label);
+                                    ui.selectable_value(&mut self.rule_io, i, crate::i18n::tr(*label));
                                 }
                             });
                             ui.end_row();
-                            ui.label(RichText::new("效率模式").size(12.0).color(MUTED));
-                            egui::ComboBox::from_id_source("rule-eff").width(200.0).selected_text(EFFICIENCY_MODES[self.rule_eff].1).show_ui(ui, |ui| {
+                            ui.label(RichText::new(crate::i18n::tr("效率模式")).size(12.0).color(MUTED));
+                            egui::ComboBox::from_id_source("rule-eff").width(200.0).selected_text(crate::i18n::tr(EFFICIENCY_MODES[self.rule_eff].1)).show_ui(ui, |ui| {
                                 for (i, (_, label)) in EFFICIENCY_MODES.iter().enumerate() {
-                                    ui.selectable_value(&mut self.rule_eff, i, *label);
+                                    ui.selectable_value(&mut self.rule_eff, i, crate::i18n::tr(*label));
                                 }
                             });
                             ui.end_row();
-                            ui.label(RichText::new("CPU 策略").size(12.0).color(MUTED));
-                            egui::ComboBox::from_id_source("rule-cpu").width(200.0).selected_text(CPU_KINDS[self.rule_cpu].1).show_ui(ui, |ui| {
+                            ui.label(RichText::new(crate::i18n::tr("CPU 策略")).size(12.0).color(MUTED));
+                            egui::ComboBox::from_id_source("rule-cpu").width(200.0).selected_text(crate::i18n::tr(CPU_KINDS[self.rule_cpu].1)).show_ui(ui, |ui| {
                                 for (i, (_, label)) in CPU_KINDS.iter().enumerate() {
-                                    ui.selectable_value(&mut self.rule_cpu, i, *label);
+                                    ui.selectable_value(&mut self.rule_cpu, i, crate::i18n::tr(*label));
                                 }
                             });
                             ui.end_row();
-                            ui.label(RichText::new("CPU 分配").size(12.0).color(MUTED));
-                            egui::ComboBox::from_id_source("rule-assign").width(200.0).selected_text(ASSIGNMENTS[self.rule_assign].1).show_ui(ui, |ui| {
+                            ui.label(RichText::new(crate::i18n::tr("CPU 分配")).size(12.0).color(MUTED));
+                            egui::ComboBox::from_id_source("rule-assign").width(200.0).selected_text(crate::i18n::tr(ASSIGNMENTS[self.rule_assign].1)).show_ui(ui, |ui| {
                                 for (i, (_, label)) in ASSIGNMENTS.iter().enumerate() {
-                                    ui.selectable_value(&mut self.rule_assign, i, *label);
+                                    ui.selectable_value(&mut self.rule_assign, i, crate::i18n::tr(*label));
                                 }
                             });
                             ui.end_row();
-                            ui.label(RichText::new("CPU / 缓存域").size(12.0).color(MUTED));
-                            ui.add(egui::TextEdit::singleline(&mut self.rule_selection).hint_text("G0:0,G0:1 / G0:L0 / 掩码名").desired_width(200.0));
+                            ui.label(RichText::new(crate::i18n::tr("CPU / 缓存域")).size(12.0).color(MUTED));
+                            ui.add(egui::TextEdit::singleline(&mut self.rule_selection).hint_text(crate::i18n::tr("G0:0,G0:1 / G0:L0 / 掩码名")).desired_width(200.0));
                             ui.end_row();
                         });
                         ui.add_space(2.0);
-                        ui.checkbox(&mut self.rule_enabled, "启用此规则");
-                        ui.checkbox(&mut self.rule_pattern, "路径模式（支持 * / ?）");
-                        ui.checkbox(&mut self.rule_prevent_sleep, "运行时阻止系统睡眠");
-                        ui.label(RichText::new("CPU 示例：G0:0,G0:1、G0:L0 或掩码名。高优先级会先确认；实时优先级被禁止。").size(11.0).color(MUTED));
+                        ui.checkbox(&mut self.rule_enabled, crate::i18n::tr("启用此规则"));
+                        ui.checkbox(&mut self.rule_pattern, crate::i18n::tr("路径模式（支持 * / ?）"));
+                        ui.checkbox(&mut self.rule_prevent_sleep, crate::i18n::tr("运行时阻止系统睡眠"));
+                        ui.label(RichText::new(crate::i18n::tr("CPU 示例：G0:0,G0:1、G0:L0 或掩码名。高优先级会先确认；实时优先级被禁止。")).size(11.0).color(MUTED));
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            if ui.add(primary_button("保存规则")).clicked() {
+                            if ui.add(primary_button(crate::i18n::tr("保存规则"))).clicked() {
                                 if let Some(rule) = self.build_rule_from_form() {
                                     if rule.priority == "high" {
                                         self.confirm = Some(Confirm::RuleSave { rule, index: editing });
@@ -1202,10 +1225,10 @@ impl App {
                                     }
                                 }
                             }
-                            if ui.add(small_button("新建")).clicked() {
+                            if ui.add(small_button(crate::i18n::tr("新建"))).clicked() {
                                 reset_req = true;
                             }
-                            if editing.is_some() && ui.add(small_button("取消编辑")).clicked() {
+                            if editing.is_some() && ui.add(small_button(crate::i18n::tr("取消编辑"))).clicked() {
                                 reset_req = true;
                             }
                         });
@@ -1253,17 +1276,17 @@ impl App {
     // ---------------- power ----------------
 
     fn page_power(&mut self, ui: &mut Ui, snap: &Snapshot, tx: &Sender<Cmd>) {
-        self.page_header(ui, PAGE_COPY[3].0, PAGE_COPY[3].1, PAGE_COPY[3].2);
+        self.page_header(ui, PAGE_COPY[3].0, crate::i18n::tr(PAGE_COPY[3].1), crate::i18n::tr(PAGE_COPY[3].2));
         let mut import_path: Option<String> = None;
         ui.horizontal(|ui| {
-            if ui.add(small_button("刷新")).clicked() {
+            if ui.add(small_button(crate::i18n::tr("刷新"))).clicked() {
                 let _ = tx.send(Cmd::RefreshPower);
             }
-            let active = snap.plans.iter().find(|p| p.active).map(|p| p.name.clone()).unwrap_or_else(|| "未知".into());
-            ui.label(RichText::new(format!("当前计划：{active}")).size(12.5).color(TEXT));
+            let active = snap.plans.iter().find(|p| p.active).map(|p| p.name.clone()).unwrap_or_else(|| crate::i18n::tr("未知").into());
+            ui.label(RichText::new((if crate::i18n::en() { format!("Current plan: {active}") } else { format!("当前计划：{active}") })).size(12.5).color(TEXT));
             let default_name = snap.settings.str_of("defaultPowerPlanName", "Balanced");
             let default_id = snap.settings.str_of("defaultPowerPlanId", "");
-            ui.label(RichText::new(format!("默认计划：{}{}", default_name, if default_id.is_empty() { "（未指定）" } else { "" })).size(12.0).color(MUTED));
+            ui.label(RichText::new(if crate::i18n::en() { format!("Default plan: {}{}", default_name, if default_id.is_empty() { crate::i18n::tr("（未指定）") } else { "".to_string() }) } else { format!("默认计划：{}{}", default_name, if default_id.is_empty() { crate::i18n::tr("（未指定）") } else { "".to_string() }) }).size(12.0).color(MUTED));
             if let Some(err) = &snap.power_error {
                 ui.label(RichText::new(err).size(12.0).color(WARN));
             }
@@ -1271,20 +1294,20 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let can_restore = snap.prev_plan.is_some() || !snap.settings.str_of("defaultPowerPlanId", "").is_empty() || snap.power_auto || snap.power_owned.is_some();
-            if ui.add_enabled(can_restore, small_button("恢复上次计划")).clicked() {
+            if ui.add_enabled(can_restore, small_button(crate::i18n::tr("恢复上次计划"))).clicked() {
                 let _ = tx.send(Cmd::RestorePowerPlan);
             }
-            if ui.add(small_button("导入 .pow")).clicked() {
-                import_path = winapi::pick_file("选择 Windows 电源计划", &[("电源计划", "*.pow"), ("所有文件", "*.*")], Some("pow"));
+            if ui.add(small_button(crate::i18n::tr("导入 .pow"))).clicked() {
+                import_path = winapi::pick_file(crate::i18n::tr("选择 Windows 电源计划"), &[(crate::i18n::tr("电源计划"), "*.pow"), (crate::i18n::tr("所有文件"), "*.*")], Some("pow"));
             }
             let picked = self.power_selected.clone().filter(|g| snap.plans.iter().any(|p| &p.guid == g));
-            if ui.add_enabled(picked.is_some(), small_button("设为默认计划")).clicked() {
+            if ui.add_enabled(picked.is_some(), small_button(crate::i18n::tr("设为默认计划"))).clicked() {
                 if let Some(g) = &picked {
                     let _ = tx.send(Cmd::SetDefaultPowerPlan(g.clone()));
                 }
             }
             let picked_active = picked.as_ref().map(|g| snap.plans.iter().any(|p| &p.guid == g && p.active)).unwrap_or(false);
-            if ui.add_enabled(picked.is_some() && !picked_active, small_button("删除所选计划")).clicked() {
+            if ui.add_enabled(picked.is_some() && !picked_active, small_button(crate::i18n::tr("删除所选计划"))).clicked() {
                 if let Some(g) = &picked {
                     let name = snap.plans.iter().find(|p| &p.guid == g).map(|p| p.name.clone()).unwrap_or_else(|| g.clone());
                     self.confirm = Some(Confirm::DeletePowerPlan { guid: g.clone(), name });
@@ -1292,10 +1315,10 @@ impl App {
             }
             if let Some(prev) = &snap.prev_plan {
                 let name = snap.plans.iter().find(|p| &p.guid == prev).map(|p| p.name.clone()).unwrap_or_else(|| prev.clone());
-                ui.label(RichText::new(format!("上次计划：{name}")).size(11.5).color(MUTED));
+                ui.label(RichText::new((if crate::i18n::en() { format!("Last plan: {name}") } else { format!("上次计划：{name}") })).size(11.5).color(MUTED));
             }
         });
-        ui.label(RichText::new("默认计划用于“退出并恢复”；不能删除当前正在使用的计划。导入的 .pow 与其他计划一样可切换、设默认或删除。").size(11.5).color(MUTED));
+        ui.label(RichText::new(crate::i18n::tr("默认计划用于“退出并恢复”；不能删除当前正在使用的计划。导入的 .pow 与其他计划一样可切换、设默认或删除。")).size(11.5).color(MUTED));
         ui.add_space(6.0);
         if let Some(path) = import_path {
             let _ = tx.send(Cmd::ImportPowerPlan(path));
@@ -1310,50 +1333,50 @@ impl App {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("内置电源计划").size(14.0).strong().color(TEXT));
-                    ui.label(RichText::new(format!("按本机 CPU 厂商推荐（检测到 {}）", if snap.cpu_vendor == "amd" { "AMD" } else { "Intel" })).size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("内置电源计划")).size(14.0).strong().color(TEXT));
+                    ui.label(RichText::new(if crate::i18n::en() { format!("Recommended for this CPU vendor (detected {})", if snap.cpu_vendor == "amd" { "AMD" } else { "Intel" }) } else { format!("按本机 CPU 厂商推荐（检测到 {}）", if snap.cpu_vendor == "amd" { "AMD" } else { "Intel" }) }).size(11.5).color(MUTED));
                 });
                 for m in &snap.embedded_plans {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&m.name).size(13.0).strong().color(TEXT));
-                        ui.label(RichText::new(if m.installed { "已在本机" } else { "未导入" }).size(11.5).color(if m.installed { DOT_ON } else { MUTED }));
+                        ui.label(RichText::new(if m.installed { crate::i18n::tr("已在本机") } else { crate::i18n::tr("未导入") }).size(11.5).color(if m.installed { DOT_ON } else { MUTED }));
                         if m.recommended {
-                            ui.label(RichText::new("推荐").size(11.5).color(ACCENT));
+                            ui.label(RichText::new(crate::i18n::tr("推荐")).size(11.5).color(ACCENT));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let label = if m.installed { "启用" } else { "导入并启用" };
+                            let label = if m.installed { crate::i18n::tr("启用") } else { crate::i18n::tr("导入并启用") };
                             if ui.add_enabled(!snap.power_auto, small_button(label)).clicked() {
                                 let _ = tx2.send(Cmd::EmbeddedPlan(m.key.clone()));
                             }
                         });
                     });
-                    ui.label(RichText::new(&m.description).size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr(&m.description)).size(11.5).color(MUTED));
                 }
-                ui.label(RichText::new("导入后与其他计划一样可临时启用、删除或导入自己的 .pow；启用联动时需先停用联动。").size(11.5).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("导入后与其他计划一样可临时启用、删除或导入自己的 .pow；启用联动时需先停用联动。")).size(11.5).color(MUTED));
             });
             ui.add_space(6.0);
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("应用电源联动 · 按列表顺序匹配").size(14.0).strong().color(TEXT));
+                    ui.label(RichText::new(crate::i18n::tr("应用电源联动 · 按列表顺序匹配")).size(14.0).strong().color(TEXT));
                     let status = if snap.power_auto {
                         match &snap.power_active_target {
-                            Some(t) => format!("已启用 · 命中 {t}"),
-                            None => "已启用 · 当前无匹配（保持原计划）".to_string(),
+                            Some(t) => (if crate::i18n::en() { format!("Enabled · matched {t}") } else { format!("已启用 · 命中 {t}") }),
+                            None => crate::i18n::tr("已启用 · 当前无匹配（保持原计划）").to_string(),
                         }
                     } else {
-                        "未启用".to_string()
+                        crate::i18n::tr("未启用").to_string()
                     };
                     ui.label(RichText::new(status).size(11.5).color(if snap.power_auto { DOT_ON } else { MUTED }));
                     if let Some(issue) = &snap.power_issue {
                         ui.label(RichText::new(issue).size(11.5).color(WARN));
                     }
                 });
-                ui.label(RichText::new("联动只在本次会话生效。目标可填进程名（如 game.exe）或完整路径；没有匹配时恢复原计划；外部改动优先。").size(11.5).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("联动只在本次会话生效。目标可填进程名（如 game.exe）或完整路径；没有匹配时恢复原计划；外部改动优先。")).size(11.5).color(MUTED));
                 let editable = !snap.power_auto && snap.power_owned.is_none();
                 egui::Grid::new("power-links").num_columns(4).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-                    ui.label(RichText::new("目标 EXE").size(11.5).color(MUTED));
-                    ui.label(RichText::new("电源计划").size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("目标 EXE")).size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("电源计划")).size(11.5).color(MUTED));
                     ui.label("");
                     ui.label("");
                     ui.end_row();
@@ -1362,29 +1385,29 @@ impl App {
                         let plan_name = snap.plans.iter().find(|p| p.guid == link.plan).map(|p| p.name.clone()).unwrap_or_else(|| link.plan.clone());
                         ui.label(RichText::new(plan_name).size(12.0).color(TEXT));
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(editable && i > 0, small_button("上移")).clicked() {
+                            if ui.add_enabled(editable && i > 0, small_button(crate::i18n::tr("上移"))).clicked() {
                                 let _ = tx2.send(Cmd::MovePowerLink { index: i, up: true });
                             }
-                            if ui.add_enabled(editable && i + 1 < snap.power_links.len(), small_button("下移")).clicked() {
+                            if ui.add_enabled(editable && i + 1 < snap.power_links.len(), small_button(crate::i18n::tr("下移"))).clicked() {
                                 let _ = tx2.send(Cmd::MovePowerLink { index: i, up: false });
                             }
                         });
-                        if ui.add_enabled(editable, small_button("移除")).clicked() {
+                        if ui.add_enabled(editable, small_button(crate::i18n::tr("移除"))).clicked() {
                             let _ = tx2.send(Cmd::RemovePowerLink(i));
                         }
                         ui.end_row();
                     }
                 });
                 if snap.power_links.is_empty() {
-                    ui.label(RichText::new("尚未配置联动条目。").size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("尚未配置联动条目。")).size(11.5).color(MUTED));
                 }
                 if plink_plan >= snap.plans.len() {
                     plink_plan = 0;
                 }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("目标 EXE").size(11.5).color(MUTED));
-                    ui.add_enabled(editable, egui::TextEdit::singleline(&mut plink_target).desired_width(200.0).hint_text("game.exe 或完整路径"));
-                    let plan_label = snap.plans.get(plink_plan).map(|p| p.name.clone()).unwrap_or_else(|| "无可用计划".into());
+                    ui.label(RichText::new(crate::i18n::tr("目标 EXE")).size(11.5).color(MUTED));
+                    ui.add_enabled(editable, egui::TextEdit::singleline(&mut plink_target).desired_width(200.0).hint_text(crate::i18n::tr("game.exe 或完整路径")));
+                    let plan_label = snap.plans.get(plink_plan).map(|p| p.name.clone()).unwrap_or_else(|| crate::i18n::tr("无可用计划").into());
                     ui.add_enabled_ui(editable && !snap.plans.is_empty(), |ui| {
                         egui::ComboBox::from_id_source("plink-plan").selected_text(plan_label).width(190.0).show_ui(ui, |ui| {
                             for (i, p) in snap.plans.iter().enumerate() {
@@ -1392,26 +1415,26 @@ impl App {
                             }
                         });
                     });
-                    if ui.add_enabled(editable && !snap.plans.is_empty(), small_button("添加")).clicked() {
+                    if ui.add_enabled(editable && !snap.plans.is_empty(), small_button(crate::i18n::tr("添加"))).clicked() {
                         if let Some(p) = snap.plans.get(plink_plan) {
                             let _ = tx2.send(Cmd::AddPowerLink { target: plink_target.trim().to_string(), plan: p.guid.clone() });
                             plink_target.clear();
                         }
                     }
                     if snap.power_auto || snap.power_owned.is_some() {
-                        if ui.add(small_button("停用并恢复")).clicked() {
+                        if ui.add(small_button(crate::i18n::tr("停用并恢复"))).clicked() {
                             let _ = tx2.send(Cmd::StopPowerLinks);
                         }
-                    } else if ui.add_enabled(!snap.power_links.is_empty(), small_button("启用联动")).clicked() {
+                    } else if ui.add_enabled(!snap.power_links.is_empty(), small_button(crate::i18n::tr("启用联动"))).clicked() {
                         let _ = tx2.send(Cmd::StartPowerLinks);
                     }
                 });
                 if !editable {
-                    ui.label(RichText::new("编辑前请先停用联动并恢复电源计划。").size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("编辑前请先停用联动并恢复电源计划。")).size(11.5).color(MUTED));
                 }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("本机电源计划（{}）", snap.plans.len())).size(13.0).strong().color(TEXT));
+            ui.label(RichText::new(if crate::i18n::en() { format!("Local Power Plans ({})", snap.plans.len()) } else { format!("本机电源计划（{}）", snap.plans.len()) }).size(13.0).strong().color(TEXT));
             for p in &snap.plans {
                 let is_picked = picked.as_deref() == Some(p.guid.as_str());
                 card().show(ui, |ui| {
@@ -1425,18 +1448,18 @@ impl App {
                             select_req = Some(p.guid.clone());
                         }
                         if p.active {
-                            ui.label(RichText::new("当前使用").size(11.5).color(DOT_ON));
+                            ui.label(RichText::new(crate::i18n::tr("当前使用")).size(11.5).color(DOT_ON));
                         }
                         if snap.settings.str_of("defaultPowerPlanId", "") == p.guid {
-                            ui.label(RichText::new("默认").size(11.5).color(ACCENT));
+                            ui.label(RichText::new(crate::i18n::tr("默认")).size(11.5).color(ACCENT));
                         }
                         if snap.power_owned.as_deref() == Some(p.guid.as_str()) {
-                            ui.label(RichText::new("联动中").size(11.5).color(ACCENT));
+                            ui.label(RichText::new(crate::i18n::tr("联动中")).size(11.5).color(ACCENT));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if p.active {
-                                ui.label(RichText::new("已激活").size(12.0).color(MUTED));
-                            } else if ui.add_enabled(!snap.power_auto, small_button("切换")).clicked() {
+                                ui.label(RichText::new(crate::i18n::tr("已激活")).size(12.0).color(MUTED));
+                            } else if ui.add_enabled(!snap.power_auto, small_button(crate::i18n::tr("切换"))).clicked() {
                                 let _ = tx2.send(Cmd::SetPowerPlan(p.guid.clone()));
                             }
                         });
@@ -1446,7 +1469,7 @@ impl App {
                 ui.add_space(6.0);
             }
             if snap.plans.is_empty() {
-                ui.label(RichText::new("尚未读取到电源计划，点击“刷新”重试。").size(12.5).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("尚未读取到电源计划，点击“刷新”重试。")).size(12.5).color(MUTED));
             }
         });
         self.plink_target = plink_target;
@@ -1459,19 +1482,19 @@ impl App {
     // ---------------- diagnostics ----------------
 
     fn page_diag(&mut self, ui: &mut Ui, snap: &Snapshot, tx: &Sender<Cmd>) {
-        self.page_header(ui, PAGE_COPY[4].0, PAGE_COPY[4].1, PAGE_COPY[4].2);
+        self.page_header(ui, PAGE_COPY[4].0, crate::i18n::tr(PAGE_COPY[4].1), crate::i18n::tr(PAGE_COPY[4].2));
         let threads: u32 = snap.processes.iter().map(|p| p.threads).sum();
         let editable = snap.processes.iter().filter(|p| p.editable).count();
         let scroll = &mut self.scroll_diag;
         capsule_scroll(ui, "diag-scroll", scroll, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (caption, value) in [
-                    ("CPU 总负载", fmt_opt(snap.cpu_total, "%", 1)),
-                    ("内存占用", fmt_opt(snap.mem_percent, "%", 1)),
-                    ("内存用量", format!("{:.0} / {:.0} MB", snap.mem_used_mb, snap.mem_total_mb)),
-                    ("进程数", snap.processes.len().to_string()),
-                    ("可调整进程", editable.to_string()),
-                    ("线程数", threads.to_string()),
+                    (crate::i18n::tr("CPU 总负载"), fmt_opt(snap.cpu_total, "%", 1)),
+                    (crate::i18n::tr("内存占用"), fmt_opt(snap.mem_percent, "%", 1)),
+                    (crate::i18n::tr("内存用量"), format!("{:.0} / {:.0} MB", snap.mem_used_mb, snap.mem_total_mb)),
+                    (crate::i18n::tr("进程数"), snap.processes.len().to_string()),
+                    (crate::i18n::tr("可调整进程"), editable.to_string()),
+                    (crate::i18n::tr("线程数"), threads.to_string()),
                 ] {
                     Frame::none().fill(CARD).rounding(Rounding::same(10.0)).stroke(Stroke::new(1.0, CARD_LINE)).inner_margin(Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
                         ui.set_min_width(150.0);
@@ -1484,8 +1507,8 @@ impl App {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("CPU 与内存 · 最近 120 个采样").size(14.0).strong().color(TEXT));
-                    ui.label(RichText::new(format!("采样 {} 次 · 最后采样 {}", snap.tick_count, snap.last_sample)).size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("CPU 与内存 · 最近 120 个采样")).size(14.0).strong().color(TEXT));
+                    ui.label(RichText::new(if crate::i18n::en() { format!("{} samples · last sample {}", snap.tick_count, snap.last_sample) } else { format!("采样 {} 次 · 最后采样 {}", snap.tick_count, snap.last_sample) }).size(11.5).color(MUTED));
                 });
                 ui.add_space(6.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 160.0), Sense::hover());
@@ -1517,45 +1540,45 @@ impl App {
                 draw_series(&snap.cpu_history, cpu_color);
                 draw_series(&snap.mem_history, mem_color);
                 painter.text(pos2(plot.left(), rect.bottom() - 6.0), Align2::LEFT_CENTER, "CPU", FontId::proportional(10.0), cpu_color);
-                painter.text(pos2(plot.left() + 34.0, rect.bottom() - 6.0), Align2::LEFT_CENTER, "内存", FontId::proportional(10.0), mem_color);
+                painter.text(pos2(plot.left() + 34.0, rect.bottom() - 6.0), Align2::LEFT_CENTER, crate::i18n::tr("内存"), FontId::proportional(10.0), mem_color);
                 if snap.cpu_history.len() < 2 {
-                    painter.text(plot.center(), Align2::CENTER_CENTER, "正在采集样本…", FontId::proportional(12.0), MUTED);
+                    painter.text(plot.center(), Align2::CENTER_CENTER, crate::i18n::tr("正在采集样本…"), FontId::proportional(12.0), MUTED);
                 }
             });
             ui.add_space(8.0);
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("会话性能基线").size(14.0).strong().color(TEXT));
-                    if ui.add_enabled(snap.cpu_history.len() >= 5, small_button("记录基线")).clicked() {
+                    ui.label(RichText::new(crate::i18n::tr("会话性能基线")).size(14.0).strong().color(TEXT));
+                    if ui.add_enabled(snap.cpu_history.len() >= 5, small_button(crate::i18n::tr("记录基线"))).clicked() {
                         let _ = tx.send(Cmd::RecordBaseline);
                     }
-                    if ui.add_enabled(snap.baseline.is_some(), small_button("清除基线")).clicked() {
+                    if ui.add_enabled(snap.baseline.is_some(), small_button(crate::i18n::tr("清除基线"))).clicked() {
                         let _ = tx.send(Cmd::ClearBaseline);
                     }
-                    if ui.add(small_button("导出 CSV")).clicked() {
+                    if ui.add(small_button(crate::i18n::tr("导出 CSV"))).clicked() {
                         let _ = tx.send(Cmd::ExportMetrics);
                     }
                 });
                 let info = match &snap.baseline {
-                    Some(b) => format!("基线 {} – {}（{} 次采样） · 对比采样 {}/30 次", b.from, b.to, b.count, snap.comparison_count),
-                    None => "至少积累 5 次采样后可记录基线；之后的新采样用于对比。".to_string(),
+                    Some(b) => if crate::i18n::en() { format!("Baseline {} – {} ({} samples) · comparison samples {}/30", b.from, b.to, b.count, snap.comparison_count) } else { format!("基线 {} – {}（{} 次采样） · 对比采样 {}/30 次", b.from, b.to, b.count, snap.comparison_count) },
+                    None => crate::i18n::tr("至少积累 5 次采样后可记录基线；之后的新采样用于对比。").to_string(),
                 };
                 ui.label(RichText::new(info).size(11.5).color(MUTED));
                 ui.add_space(4.0);
                 if let Some(base) = &snap.baseline {
                     let comp = &snap.comparison;
                     egui::Grid::new("baseline-rows").num_columns(4).spacing([16.0, 4.0]).show(ui, |ui| {
-                        for t in ["指标", "基线均值 / 峰值", "对比均值 / 峰值", "均值差"] {
+                        for t in [crate::i18n::tr("指标"), crate::i18n::tr("基线均值 / 峰值"), crate::i18n::tr("对比均值 / 峰值"), crate::i18n::tr("均值差")] {
                             ui.add_sized([110.0, 18.0], egui::Label::new(RichText::new(t).size(11.0).strong().color(MUTED)));
                         }
                         ui.end_row();
-                        let rows: [(&str, &crate::worker::MetricStats, &crate::worker::MetricStats, &str, usize); 5] = [
-                            ("CPU 总负载", &base.cpu, &comp.cpu, "%", 1),
-                            ("内存占用", &base.memory, &comp.memory, "%", 1),
-                            ("DPC 时间", &base.dpc, &comp.dpc, "%", 3),
-                            ("ISR 时间", &base.isr, &comp.isr, "%", 3),
-                            ("硬件中断", &base.rate, &comp.rate, " 次/秒", 0),
+                        let rows: [(String, &crate::worker::MetricStats, &crate::worker::MetricStats, String, usize); 5] = [
+                            (crate::i18n::tr("CPU 总负载"), &base.cpu, &comp.cpu, "%".to_string(), 1),
+                            (crate::i18n::tr("内存占用"), &base.memory, &comp.memory, "%".to_string(), 1),
+                            (crate::i18n::tr("DPC 时间"), &base.dpc, &comp.dpc, "%".to_string(), 3),
+                            (crate::i18n::tr("ISR 时间"), &base.isr, &comp.isr, "%".to_string(), 3),
+                            (crate::i18n::tr("硬件中断"), &base.rate, &comp.rate, crate::i18n::tr(" 次/秒"), 0),
                         ];
                         for (label, a, b, unit, digits) in rows {
                             ui.add_sized([110.0, 20.0], egui::Label::new(RichText::new(label).size(12.0).color(TEXT)));
@@ -1569,7 +1592,7 @@ impl App {
                             ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(pair(a)).size(12.0).color(MUTED)));
                             ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(pair(b)).size(12.0).color(TEXT)));
                             let delta = if a.count >= 5 && b.count >= 5 {
-                                format!("{:.*}{}", digits, b.mean - a.mean, if unit == "%" { " 个百分点" } else { unit })
+                                format!("{:.*}{}", digits, b.mean - a.mean, if unit == "%" { crate::i18n::tr(" 个百分点") } else { unit.clone() })
                             } else {
                                 "—".to_string()
                             };
@@ -1582,10 +1605,10 @@ impl App {
             ui.add_space(8.0);
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("CPU 占用最高的进程").size(14.0).strong().color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("CPU 占用最高的进程")).size(14.0).strong().color(TEXT));
                 ui.add_space(4.0);
                 egui::Grid::new("diag-top").num_columns(4).spacing([16.0, 4.0]).show(ui, |ui| {
-                    for t in ["进程", "PID", "CPU", "工作集"] {
+                    for t in [crate::i18n::tr("进程"), "PID".to_string(), "CPU".to_string(), crate::i18n::tr("工作集")] {
                         ui.add_sized([90.0, 18.0], egui::Label::new(RichText::new(t).size(11.0).strong().color(MUTED)));
                     }
                     ui.end_row();
@@ -1604,13 +1627,13 @@ impl App {
     // ---------------- activity ----------------
 
     fn page_activity(&mut self, ui: &mut Ui, snap: &Snapshot, tx: &Sender<Cmd>) {
-        self.page_header(ui, PAGE_COPY[5].0, PAGE_COPY[5].1, PAGE_COPY[5].2);
+        self.page_header(ui, PAGE_COPY[5].0, crate::i18n::tr(PAGE_COPY[5].1), crate::i18n::tr(PAGE_COPY[5].2));
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} 条记录 · 最新在前", snap.activity.len())).size(12.0).color(MUTED));
-            if ui.add(small_button("导出完整审计")).clicked() {
+            ui.label(RichText::new(if crate::i18n::en() { format!("{} entries · newest first", snap.activity.len()) } else { format!("{} 条记录 · 最新在前", snap.activity.len()) }).size(12.0).color(MUTED));
+            if ui.add(small_button(crate::i18n::tr("导出完整审计"))).clicked() {
                 let _ = tx.send(Cmd::ExportActivity);
             }
-            if ui.add(small_button("清空记录")).clicked() {
+            if ui.add(small_button(crate::i18n::tr("清空记录"))).clicked() {
                 let _ = tx.send(Cmd::ClearActivity);
             }
         });
@@ -1620,7 +1643,7 @@ impl App {
             Frame::none().fill(PANEL).rounding(Rounding::same(10.0)).inner_margin(Margin::symmetric(14.0, 8.0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if snap.activity.is_empty() {
-                    ui.label(RichText::new("暂无活动记录。").size(12.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("暂无活动记录。")).size(12.5).color(MUTED));
                 }
                 for e in snap.activity.iter().rev() {
                     ui.horizontal(|ui| {
@@ -1643,7 +1666,7 @@ impl App {
     // ---------------- tweaks + Game Boost ----------------
 
     fn page_tweaks(&mut self, ui: &mut Ui, snap: &Snapshot, tx: &Sender<Cmd>) {
-        self.page_header(ui, PAGE_COPY[6].0, PAGE_COPY[6].1, PAGE_COPY[6].2);
+        self.page_header(ui, PAGE_COPY[6].0, crate::i18n::tr(PAGE_COPY[6].1), crate::i18n::tr(PAGE_COPY[6].2));
         // sync Game Boost editable buffers when settings change elsewhere
         let sig = format!(
             "{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -1665,42 +1688,68 @@ impl App {
             self.gb_apo = snap.settings.list_of("gameBoostApoGames").join(", ");
         }
         let tx2 = tx.clone();
-        ui.horizontal(|ui| {
+        let sleep_card = |ui: &mut Ui| {
             card().show(ui, |ui| {
                 ui.set_min_width(300.0);
-                ui.label(RichText::new("睡眠抑制").size(13.5).strong().color(TEXT));
-                let awake_label = match snap.awake.as_str() {
-                    "system" => "系统保持唤醒",
-                    "display" => "系统及显示器保持唤醒",
-                    _ => "关闭",
-                };
-                ui.label(RichText::new(format!("当前：{awake_label}")).size(12.0).color(ACCENT));
-                ui.horizontal(|ui| {
-                    for (label, mode) in [("关闭", "off"), ("系统保持唤醒", "system"), ("系统及显示器唤醒", "display")] {
-                        let active = snap.awake == mode;
-                        let b = egui::Button::new(RichText::new(label).size(12.0).color(if active { Color32::from_rgb(0x10, 0x10, 0x12) } else { TEXT }))
-                            .fill(if active { Color32::from_rgb(0xb9, 0xdd, 0xf3) } else { Color32::from_rgb(0x2c, 0x2c, 0x30) })
-                            .rounding(Rounding::same(13.0))
-                            .min_size(vec2(0.0, 26.0));
-                        if ui.add(b).clicked() && !active {
-                            let _ = tx2.send(Cmd::SetAwake(mode.to_string()));
+                let body = |ui: &mut Ui| {
+                    ui.label(RichText::new(crate::i18n::tr("睡眠抑制")).size(13.5).strong().color(TEXT));
+                    let awake_label = match snap.awake.as_str() {
+                        "system" => crate::i18n::tr("系统保持唤醒"),
+                        "display" => crate::i18n::tr("系统及显示器保持唤醒"),
+                        _ => crate::i18n::tr("关闭"),
+                    };
+                    ui.label(RichText::new((if crate::i18n::en() { format!("Current: {awake_label}") } else { format!("当前：{awake_label}") })).size(12.0).color(ACCENT));
+                    ui.horizontal(|ui| {
+                        for (label, mode) in [(crate::i18n::tr("关闭"), "off"), (crate::i18n::tr("系统保持唤醒"), "system"), (crate::i18n::tr("系统及显示器唤醒"), "display")] {
+                            let active = snap.awake == mode;
+                            let b = egui::Button::new(RichText::new(label).size(12.0).color(if active { Color32::from_rgb(0x10, 0x10, 0x12) } else { TEXT }))
+                                .fill(if active { Color32::from_rgb(0xb9, 0xdd, 0xf3) } else { Color32::from_rgb(0x2c, 0x2c, 0x30) })
+                                .rounding(Rounding::same(13.0))
+                                .min_size(vec2(0.0, 26.0));
+                            if ui.add(b).clicked() && !active {
+                                let _ = tx2.send(Cmd::SetAwake(mode.to_string()));
+                            }
                         }
-                    }
-                });
+                    });
+                };
+                if crate::i18n::en() {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(430.0);
+                        body(ui);
+                    });
+                } else {
+                    body(ui);
+                }
             });
+        };
+        let graphics_card = |ui: &mut Ui| {
             card().show(ui, |ui| {
                 ui.set_min_width(280.0);
-                ui.label(RichText::new("Windows 图形设置").size(13.5).strong().color(TEXT));
-                ui.label(RichText::new("打开系统图形设置页，为应用选择 GPU 偏好。").size(11.5).color(MUTED));
-                ui.horizontal(|ui| {
-                    if ui.add(small_button("图形设置")).clicked() {
-                        winapi::shell_open("ms-settings:display-advancedgraphics");
-                    }
-                    if ui.add(small_button("默认图形设置")).clicked() {
-                        winapi::shell_open("ms-settings:display-advancedgraphics-default");
-                    }
-                });
+                let body = |ui: &mut Ui| {
+                    ui.label(RichText::new(crate::i18n::tr("Windows 图形设置")).size(13.5).strong().color(TEXT));
+                    ui.label(RichText::new(crate::i18n::tr("打开系统图形设置页，为应用选择 GPU 偏好。")).size(11.5).color(MUTED));
+                    ui.horizontal(|ui| {
+                        if ui.add(small_button(crate::i18n::tr("图形设置"))).clicked() {
+                            winapi::shell_open("ms-settings:display-advancedgraphics");
+                        }
+                        if ui.add(small_button(crate::i18n::tr("默认图形设置"))).clicked() {
+                            winapi::shell_open("ms-settings:display-advancedgraphics-default");
+                        }
+                    });
+                };
+                if crate::i18n::en() {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(430.0);
+                        body(ui);
+                    });
+                } else {
+                    body(ui);
+                }
             });
+        };
+        ui.horizontal(|ui| {
+            sleep_card(ui);
+            graphics_card(ui);
         });
         ui.add_space(8.0);
         // Game Boost card
@@ -1710,46 +1759,46 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Game Boost").size(15.0).strong().color(TEXT));
                 let state = if gb.enabled {
-                    "运行中"
+                    crate::i18n::tr("运行中")
                 } else if gb.auto_enable && !gb.auto_suppressed {
-                    "待机（检测到游戏自动开启）"
+                    crate::i18n::tr("待机（检测到游戏自动开启）")
                 } else {
-                    "关闭"
+                    crate::i18n::tr("关闭")
                 };
-                ui.label(RichText::new(format!("{state} · {} · 活动游戏 {} · 影响 {} 进程", gb.mode, gb.active_game.clone().unwrap_or_else(|| "无".into()), gb.adjustments)).size(12.0).color(ACCENT));
+                ui.label(RichText::new(if crate::i18n::en() { format!("{state} · {} · Active game {} · {} process(es) affected", gb.mode, gb.active_game.clone().unwrap_or_else(|| crate::i18n::tr("无").into()), gb.adjustments) } else { format!("{state} · {} · 活动游戏 {} · 影响 {} 进程", gb.mode, gb.active_game.clone().unwrap_or_else(|| crate::i18n::tr("无").into()), gb.adjustments) }).size(12.0).color(ACCENT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if snap.pending_tweaks > 0 && ui.add(small_button(&format!("还原全部微调 ({})", snap.pending_tweaks))).clicked() {
+                    if snap.pending_tweaks > 0 && ui.add(small_button(&if crate::i18n::en() { format!("Restore All Tweaks ({})", snap.pending_tweaks) } else { format!("还原全部微调 ({})", snap.pending_tweaks) })).clicked() {
                         self.confirm = Some(Confirm::RestoreAllTweaks);
                     }
                 });
             });
-            ui.label(RichText::new(format!("判定：{} · {}", gb.kind, gb.reason)).size(11.5).color(MUTED));
+            ui.label(RichText::new(if crate::i18n::en() { format!("Decision: {} · {}", gb.kind, gb.reason) } else { format!("判定：{} · {}", gb.kind, gb.reason) }).size(11.5).color(MUTED));
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
-                ui.label(RichText::new("启用 Game Boost").size(12.5).color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("启用 Game Boost")).size(12.5).color(TEXT));
                 if toggle_switch(ui, gb.enabled).clicked() {
                     let _ = tx2.send(Cmd::SetGameBoost { enabled: Some(!gb.enabled), auto_enable: None, mode: None, above_normal: None, suppress: None, manual: None, excluded: None, background: None, apo: None });
                 }
                 ui.add_space(8.0);
-                ui.label(RichText::new("检测到游戏自动开启").size(12.5).color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("检测到游戏自动开启")).size(12.5).color(TEXT));
                 if toggle_switch(ui, gb.auto_enable).clicked() {
                     let _ = tx2.send(Cmd::SetGameBoost { enabled: None, auto_enable: Some(!gb.auto_enable), mode: None, above_normal: None, suppress: None, manual: None, excluded: None, background: None, apo: None });
                 }
                 ui.add_space(8.0);
-                ui.label(RichText::new("高于正常优先级").size(12.5).color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("高于正常优先级")).size(12.5).color(TEXT));
                 let above = snap.settings.bool_of("gameBoostAboveNormalPriority", false);
                 if toggle_switch(ui, above).clicked() {
                     let _ = tx2.send(Cmd::SetGameBoost { enabled: None, auto_enable: None, mode: None, above_normal: Some(!above), suppress: None, manual: None, excluded: None, background: None, apo: None });
                 }
                 ui.add_space(8.0);
-                ui.label(RichText::new("后台抑制").size(12.5).color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("后台抑制")).size(12.5).color(TEXT));
                 let suppress = snap.settings.bool_of("gameBoostBackgroundSuppression", true);
                 if toggle_switch(ui, suppress).clicked() {
                     let _ = tx2.send(Cmd::SetGameBoost { enabled: None, auto_enable: None, mode: None, above_normal: None, suppress: Some(!suppress), manual: None, excluded: None, background: None, apo: None });
                 }
                 ui.add_space(8.0);
-                ui.label(RichText::new("模式").size(12.5).color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("模式")).size(12.5).color(TEXT));
                 let mut mode_idx = match snap.settings.str_of("gameBoostMode", "Automatic").as_str() {
                     "Isolation" => 1,
                     "IntelApo" => 2,
@@ -1767,21 +1816,21 @@ impl App {
             });
             ui.add_space(2.0);
             egui::Grid::new("gb-lists").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label(RichText::new("后台列表").size(12.0).color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.gb_bg).hint_text("逗号分隔，如 chrome, msedge").desired_width(560.0));
+                ui.label(RichText::new(crate::i18n::tr("后台列表")).size(12.0).color(MUTED));
+                ui.add(egui::TextEdit::singleline(&mut self.gb_bg).hint_text(crate::i18n::tr("逗号分隔，如 chrome, msedge")).desired_width(560.0));
                 ui.end_row();
-                ui.label(RichText::new("手动游戏").size(12.0).color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.gb_manual).hint_text("逗号分隔，如 game.exe, MyGame").desired_width(560.0));
+                ui.label(RichText::new(crate::i18n::tr("手动游戏")).size(12.0).color(MUTED));
+                ui.add(egui::TextEdit::singleline(&mut self.gb_manual).hint_text(crate::i18n::tr("逗号分隔，如 game.exe, MyGame")).desired_width(560.0));
                 ui.end_row();
-                ui.label(RichText::new("排除游戏").size(12.0).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("排除游戏")).size(12.0).color(MUTED));
                 ui.add(egui::TextEdit::singleline(&mut self.gb_excluded).desired_width(560.0));
                 ui.end_row();
-                ui.label(RichText::new("APO 游戏").size(12.0).color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.gb_apo).hint_text("IntelApo 模式下交给 Intel APO 的游戏").desired_width(560.0));
+                ui.label(RichText::new(crate::i18n::tr("APO 游戏")).size(12.0).color(MUTED));
+                ui.add(egui::TextEdit::singleline(&mut self.gb_apo).hint_text(crate::i18n::tr("IntelApo 模式下交给 Intel APO 的游戏")).desired_width(560.0));
                 ui.end_row();
             });
             ui.horizontal(|ui| {
-                if ui.add(primary_button("保存并应用")).clicked() {
+                if ui.add(primary_button(crate::i18n::tr("保存并应用"))).clicked() {
                     let _ = tx2.send(Cmd::SetGameBoost {
                         enabled: None,
                         auto_enable: None,
@@ -1794,13 +1843,18 @@ impl App {
                         apo: Some(self.gb_apo.clone()),
                     });
                 }
-                ui.label(RichText::new("检测到前台游戏自动开启；手动关闭后不会立即被同一游戏重新打开。").size(11.5).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("检测到前台游戏自动开启；手动关闭后不会立即被同一游戏重新打开。")).size(11.5).color(MUTED));
+            });
+            let hint_w = (ui.available_width() - 30.0).max(200.0);
+            ui.scope(|ui| {
+                ui.set_max_width(hint_w);
+                ui.add(egui::Label::new(RichText::new(crate::i18n::tr("检测方式：平台目录（Steam / Epic / Xbox / GOG / EA / Ubisoft / Battle.net / Riot / WeGame 等）、平台安装记录、可执行文件特征（如 -Win64-Shipping）与引擎标记（Unity / Unreal / Godot / GameMaker）；手动游戏与排除列表优先。")).size(11.5).color(MUTED)).wrap());
             });
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} 项系统微调", snap.tweaks.len())).size(14.0).strong().color(TEXT));
-            if ui.add(small_button("刷新状态")).clicked() {
+            ui.label(RichText::new(if crate::i18n::en() { format!("{} system tweaks", snap.tweaks.len()) } else { format!("{} 项系统微调", snap.tweaks.len()) }).size(14.0).strong().color(TEXT));
+            if ui.add(small_button(crate::i18n::tr("刷新状态"))).clicked() {
                 let _ = tx.send(Cmd::RefreshTweaks);
             }
         });
@@ -1813,7 +1867,7 @@ impl App {
         capsule_scroll(ui, "tweaks-scroll", &mut off, |ui| {
             if snap.tweaks.is_empty() {
                 ui.add_space(20.0);
-                let msg = if snap.tweaks_loading { "正在读取系统微调状态…" } else { "暂无系统微调数据，点击“刷新状态”重试。" };
+                let msg = if snap.tweaks_loading { crate::i18n::tr("正在读取系统微调状态…") } else { crate::i18n::tr("暂无系统微调数据，点击“刷新状态”重试。") };
                 ui.label(RichText::new(msg).size(13.0).color(MUTED));
             }
             for t in &snap.tweaks {
@@ -1838,7 +1892,7 @@ impl App {
                 ui.add_space(6.0);
             }
             ui.add_space(2.0);
-            ui.label(RichText::new("所有写入先备份；内存完整性与后台录制只读并打开 Windows 设置页。HAGS/GPU 更改可能需要重启。").size(11.5).color(MUTED));
+            ui.label(RichText::new(crate::i18n::tr("所有写入先备份；内存完整性与后台录制只读并打开 Windows 设置页。HAGS/GPU 更改可能需要重启。")).size(11.5).color(MUTED));
         });
         self.scroll_tweaks = off;
         let _ = &tx3;
@@ -1853,15 +1907,15 @@ impl App {
     // ---------------- interrupts ----------------
 
     fn page_interrupts(&mut self, ui: &mut Ui, snap: &Snapshot, tx: &Sender<Cmd>) {
-        self.page_header(ui, PAGE_COPY[7].0, PAGE_COPY[7].1, PAGE_COPY[7].2);
+        self.page_header(ui, PAGE_COPY[7].0, crate::i18n::tr(PAGE_COPY[7].1), crate::i18n::tr(PAGE_COPY[7].2));
         let rows = &snap.interrupts;
         let avg_dpc = if rows.is_empty() { 0.0 } else { rows.iter().map(|r| r.dpc).sum::<f32>() / rows.len() as f32 };
         let avg_isr = if rows.is_empty() { 0.0 } else { rows.iter().map(|r| r.isr).sum::<f32>() / rows.len() as f32 };
         let total_rate: f32 = rows.iter().map(|r| r.rate).sum();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("CPU {} 个 · 平均 DPC {:.2}% · 平均 ISR {:.2}% · 硬件中断 {:.0} 次/秒", rows.len(), avg_dpc, avg_isr, total_rate)).size(12.5).color(ACCENT));
+            ui.label(RichText::new(if crate::i18n::en() { format!("{} CPUs · avg DPC {:.2}% · avg ISR {:.2}% · hardware interrupts {:.0}/sec", rows.len(), avg_dpc, avg_isr, total_rate) } else { format!("CPU {} 个 · 平均 DPC {:.2}% · 平均 ISR {:.2}% · 硬件中断 {:.0} 次/秒", rows.len(), avg_dpc, avg_isr, total_rate) }).size(12.5).color(ACCENT));
             if let Some(rem) = snap.int_measuring {
-                ui.label(RichText::new(format!("测量中… 剩余 {:.0} 秒", rem.max(0.0))).size(12.0).color(WARN));
+                ui.label(RichText::new(if crate::i18n::en() { format!("Measuring… {:.0}s left", rem.max(0.0)) } else { format!("测量中… 剩余 {:.0} 秒", rem.max(0.0)) }).size(12.0).color(WARN));
             }
         });
         ui.add_space(4.0);
@@ -1880,9 +1934,9 @@ impl App {
         capsule_scroll(ui, "interrupts-scroll", scroll, |ui| {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("按需中断测量").size(14.0).strong().color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("按需中断测量")).size(14.0).strong().color(TEXT));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("秒").size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("秒")).size(11.5).color(MUTED));
                     let secs = [5usize, 10, 15];
                     egui::ComboBox::from_id_source("int-secs").selected_text(format!("{}", secs[int_seconds.min(2)])).width(64.0).show_ui(ui, |ui| {
                         for (i, s) in secs.iter().enumerate() {
@@ -1890,25 +1944,25 @@ impl App {
                         }
                     });
                     let measuring = snap.int_measuring.is_some();
-                    if ui.add_enabled(!measuring, small_button("开始测量")).clicked() {
+                    if ui.add_enabled(!measuring, small_button(crate::i18n::tr("开始测量"))).clicked() {
                         let _ = tx2.send(Cmd::MeasureInterrupts([5.0f32, 10.0, 15.0][int_seconds.min(2)]));
                     }
-                    if ui.add_enabled(snap.int_measure.is_some(), small_button("设为基准")).clicked() {
+                    if ui.add_enabled(snap.int_measure.is_some(), small_button(crate::i18n::tr("设为基准"))).clicked() {
                         let _ = tx2.send(Cmd::SetInterruptBaseline);
                     }
                     if let Some(b) = &snap.int_baseline {
-                        ui.label(RichText::new(format!("基准：{} 秒测量", b.seconds.round() as u32)).size(11.5).color(MUTED));
+                        ui.label(RichText::new(if crate::i18n::en() { format!("Baseline: {}s measurement", b.seconds.round() as u32) } else { format!("基准：{} 秒测量", b.seconds.round() as u32) }).size(11.5).color(MUTED));
                     }
                 });
                 if let Some(m) = &snap.int_measure {
                     let busiest = m.busiest_cpu.clone().unwrap_or_else(|| "—".into());
-                    ui.label(RichText::new(format!("最忙 CPU {busiest} · 平均驱动时间 {:.2}% · 平均中断 {:.0} /秒", m.total_latency, m.total_rate)).size(12.5).color(TEXT));
+                    ui.label(RichText::new(if crate::i18n::en() { format!("Busiest CPU {busiest} · avg driver time {:.2}% · avg interrupts {:.0}/sec", m.total_latency, m.total_rate) } else { format!("最忙 CPU {busiest} · 平均驱动时间 {:.2}% · 平均中断 {:.0} /秒", m.total_latency, m.total_rate) }).size(12.5).color(TEXT));
                     if let Some((tok, pct, avg)) = &m.hot {
-                        ui.label(RichText::new(format!("热点：{tok} 延迟 {pct:.2}%（平均 {avg:.2}%）")).size(12.0).color(WARN));
+                        ui.label(RichText::new((if crate::i18n::en() { format!("Hotspot: {tok} latency {pct:.2}% (avg {avg:.2}%)") } else { format!("热点：{tok} 延迟 {pct:.2}%（平均 {avg:.2}%）") })).size(12.0).color(WARN));
                     }
-                    ui.label(RichText::new(format!("{} 秒 · {} 个 CPU · {}", m.seconds.round() as u32, m.cpus.len(), if m.has_baseline { "相对基准的变化见最后一列" } else { "首次测量已自动成为基准" })).size(11.5).color(MUTED));
+                    ui.label(RichText::new(if crate::i18n::en() { format!("{}s · {} CPUs · {}", m.seconds.round() as u32, m.cpus.len(), if m.has_baseline { crate::i18n::tr("相对基准的变化见最后一列") } else { crate::i18n::tr("首次测量已自动成为基准") }) } else { format!("{} 秒 · {} 个 CPU · {}", m.seconds.round() as u32, m.cpus.len(), if m.has_baseline { crate::i18n::tr("相对基准的变化见最后一列") } else { crate::i18n::tr("首次测量已自动成为基准") }) }).size(11.5).color(MUTED));
                     egui::Grid::new("int-measure-grid").num_columns(7).spacing(vec2(18.0, 4.0)).show(ui, |ui| {
-                        for t in ["CPU", "程序 %", "驱动 %", "ISR %", "DPC %", "中断/秒", "变化"] {
+                        for t in ["CPU".to_string(), crate::i18n::tr("程序 %"), crate::i18n::tr("驱动 %"), "ISR %".to_string(), "DPC %".to_string(), crate::i18n::tr("中断/秒"), crate::i18n::tr("变化")] {
                             ui.label(RichText::new(t).size(11.0).strong().color(MUTED));
                         }
                         ui.end_row();
@@ -1928,27 +1982,27 @@ impl App {
                         }
                     });
                 } else if snap.int_measuring.is_none() {
-                    ui.label(RichText::new("点击“开始测量”采集指定秒数的每核心中断延迟；首次测量自动作为基准。").size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("点击“开始测量”采集指定秒数的每核心中断延迟；首次测量自动作为基准。")).size(11.5).color(MUTED));
                 }
             });
             ui.add_space(6.0);
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("设备中断布局 · MSI · 设备开关 · 网络 RSS").size(14.0).strong().color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("设备中断布局 · MSI · 设备开关 · 网络 RSS")).size(14.0).strong().color(TEXT));
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(small_button("刷新设备")).clicked() {
+                    if ui.add(small_button(crate::i18n::tr("刷新设备"))).clicked() {
                         let _ = tx2.send(Cmd::RefreshDevices);
                     }
-                    if ui.add_enabled(snap.device_view.loaded, small_button("预览建议布局")).clicked() {
+                    if ui.add_enabled(snap.device_view.loaded, small_button(crate::i18n::tr("预览建议布局"))).clicked() {
                         let _ = tx2.send(Cmd::PreviewDeviceLayout);
                     }
-                    if ui.add_enabled(snap.device_view.loaded, small_button("应用布局并重启")).clicked() {
+                    if ui.add_enabled(snap.device_view.loaded, small_button(crate::i18n::tr("应用布局并重启"))).clicked() {
                         local_confirm = Some(Confirm::ApplyLayout { restart: true });
                     }
-                    if ui.add_enabled(snap.int_backups > 0, small_button("还原全部")).clicked() {
+                    if ui.add_enabled(snap.int_backups > 0, small_button(crate::i18n::tr("还原全部"))).clicked() {
                         local_confirm = Some(Confirm::DevicesRestoreAll);
                     }
-                    ui.label(RichText::new(format!("设备 {} 个 · 已备份 {} 项{}", snap.device_view.devices.len(), snap.int_backups, if snap.admin { "" } else { " · 需要管理员权限写入" })).size(11.5).color(MUTED));
+                    ui.label(RichText::new(if crate::i18n::en() { format!("{} device(s) · {} backup(s){}", snap.device_view.devices.len(), snap.int_backups, if snap.admin { String::new() } else { crate::i18n::tr(" · 需要管理员权限写入") }) } else { format!("设备 {} 个 · 已备份 {} 项{}", snap.device_view.devices.len(), snap.int_backups, if snap.admin { String::new() } else { crate::i18n::tr(" · 需要管理员权限写入") }) }).size(11.5).color(MUTED));
                 });
                 if !snap.device_view.error.is_empty() {
                     ui.label(RichText::new(&snap.device_view.error).size(11.5).color(WARN));
@@ -1957,13 +2011,13 @@ impl App {
                     ui.add_space(4.0);
                     Frame::none().fill(FIELD).rounding(Rounding::same(8.0)).inner_margin(Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new("建议布局").size(12.5).strong().color(TEXT));
-                        ui.label(RichText::new("每个角色（显卡、USB、网络、音频）分配独立核心，绝不用 CPU 0，并避开 Game Boost 分配给游戏的核心。").size(11.5).color(MUTED));
+                        ui.label(RichText::new(crate::i18n::tr("建议布局")).size(12.5).strong().color(TEXT));
+                        ui.label(RichText::new(crate::i18n::tr("每个角色（显卡、USB、网络、音频）分配独立核心，绝不用 CPU 0，并避开 Game Boost 分配给游戏的核心。")).size(11.5).color(MUTED));
                         if !plan.available {
                             ui.label(RichText::new(&plan.reason).size(12.0).color(WARN));
                         } else {
                             egui::Grid::new("layout-plan-grid").num_columns(4).spacing(vec2(16.0, 4.0)).show(ui, |ui| {
-                                for t in ["设备", "当前", "之后", "状态"] {
+                                for t in [crate::i18n::tr("设备"), crate::i18n::tr("当前"), crate::i18n::tr("之后"), crate::i18n::tr("状态")] {
                                     ui.label(RichText::new(t).size(11.0).strong().color(MUTED));
                                 }
                                 ui.end_row();
@@ -1976,21 +2030,21 @@ impl App {
                                 }
                             });
                             ui.horizontal(|ui| {
-                                ui.checkbox(&mut layout_restart, RichText::new("立即重启已更改的设备并重新测量").size(12.0).color(TEXT));
-                                if ui.add(small_button("应用布局")).clicked() {
+                                ui.checkbox(&mut layout_restart, RichText::new(crate::i18n::tr("立即重启已更改的设备并重新测量")).size(12.0).color(TEXT));
+                                if ui.add(small_button(crate::i18n::tr("应用布局"))).clicked() {
                                     local_confirm = Some(Confirm::ApplyLayout { restart: layout_restart });
                                 }
                             });
-                            ui.label(RichText::new("显卡可能黑屏几秒，USB 设备和网络可能会中断几秒钟。如果不勾选，更改将在下次 Windows 重启后生效。").size(11.5).color(MUTED));
+                            ui.label(RichText::new(crate::i18n::tr("显卡可能黑屏几秒，USB 设备和网络可能会中断几秒钟。如果不勾选，更改将在下次 Windows 重启后生效。")).size(11.5).color(MUTED));
                         }
                     });
                 }
                 ui.add_space(4.0);
                 if snap.device_view.devices.is_empty() {
-                    ui.label(RichText::new(if snap.device_view.loaded { "未发现可管理的设备。" } else { "正在读取设备列表…" }).size(12.0).color(MUTED));
+                    ui.label(RichText::new(if snap.device_view.loaded { crate::i18n::tr("未发现可管理的设备。") } else { crate::i18n::tr("正在读取设备列表…") }).size(12.0).color(MUTED));
                 } else {
                     egui::Grid::new("int-device-grid").num_columns(5).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
-                        for t in ["设备", "类型", "状态", "中断核心", "MSI"] {
+                        for t in [crate::i18n::tr("设备"), crate::i18n::tr("类型"), crate::i18n::tr("状态"), crate::i18n::tr("中断核心"), "MSI".to_string()] {
                             ui.label(RichText::new(t).size(11.0).strong().color(MUTED));
                         }
                         ui.end_row();
@@ -2003,43 +2057,43 @@ impl App {
                                 int_device = Some(d.instance_id.clone());
                             }
                             ui.label(RichText::new(Self::role_label(&d.class, d.role.as_deref())).size(12.0).color(MUTED));
-                            ui.label(RichText::new(if d.disabled { "已禁用".to_string() } else if d.working { "正常".to_string() } else { d.status.clone() }).size(12.0).color(if d.working { TEXT } else { WARN }));
+                            ui.label(RichText::new(if d.disabled { crate::i18n::tr("已禁用").to_string() } else if d.working { crate::i18n::tr("正常").to_string() } else { d.status.clone() }).size(12.0).color(if d.working { TEXT } else { WARN }));
                             let core_txt = if d.has_affinity {
                                 format!("CPU {}", 63 - d.affinity_mask.leading_zeros())
                             } else if d.spread_policy {
-                                "分散".to_string()
+                                crate::i18n::tr("分散").to_string()
                             } else {
-                                "默认".to_string()
+                                crate::i18n::tr("默认").to_string()
                             };
                             ui.label(RichText::new(core_txt).size(12.0).color(TEXT));
-                            ui.label(RichText::new(if d.msi_enabled { "开" } else if d.msi_capable { "关" } else { "—" }).size(12.0).color(MUTED));
+                            ui.label(RichText::new(if d.msi_enabled { crate::i18n::tr("开") } else if d.msi_capable { crate::i18n::tr("关") } else { "—".to_string() }).size(12.0).color(MUTED));
                             ui.end_row();
                         }
                     });
                 }
                 let picked_dev = snap.device_view.devices.iter().find(|d| int_device.as_deref() == Some(d.instance_id.as_str())).cloned();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("中断核心 G0:n 或掩码").size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("中断核心 G0:n 或掩码")).size(11.5).color(MUTED));
                     ui.add(egui::TextEdit::singleline(&mut int_mask).desired_width(110.0).hint_text("G0:3 / 0x8 / 0"));
-                    if ui.add_enabled(picked_dev.is_some(), small_button("设中断核心")).clicked() {
+                    if ui.add_enabled(picked_dev.is_some(), small_button(crate::i18n::tr("设中断核心"))).clicked() {
                         if let Some(d) = &picked_dev {
                             match Self::parse_int_mask(int_mask.trim()) {
                                 Some(mask) => local_confirm = Some(Confirm::DeviceAffinity { instance_id: d.instance_id.clone(), name: d.name.clone(), mask }),
-                                None => mask_err = Some("掩码格式示例：G0:3 或 0x8 或 0（0 表示恢复默认）".to_string()),
+                                None => mask_err = Some(crate::i18n::tr("掩码格式示例：G0:3 或 0x8 或 0（0 表示恢复默认）").to_string()),
                             }
                         }
                     }
-                    if ui.add_enabled(picked_dev.is_some(), small_button("切换 MSI")).clicked() {
+                    if ui.add_enabled(picked_dev.is_some(), small_button(crate::i18n::tr("切换 MSI"))).clicked() {
                         if let Some(d) = &picked_dev {
                             local_confirm = Some(Confirm::DeviceMsi { instance_id: d.instance_id.clone(), name: d.name.clone(), enabled: !d.msi_enabled });
                         }
                     }
-                    if ui.add_enabled(picked_dev.is_some(), small_button("启用 / 禁用")).clicked() {
+                    if ui.add_enabled(picked_dev.is_some(), small_button(crate::i18n::tr("启用 / 禁用"))).clicked() {
                         if let Some(d) = &picked_dev {
                             local_confirm = Some(Confirm::DeviceEnabled { instance_id: d.instance_id.clone(), name: d.name.clone(), enabled: d.disabled });
                         }
                     }
-                    if ui.add_enabled(picked_dev.is_some(), small_button("还原所选")).clicked() {
+                    if ui.add_enabled(picked_dev.is_some(), small_button(crate::i18n::tr("还原所选"))).clicked() {
                         if let Some(d) = &picked_dev {
                             local_confirm = Some(Confirm::DeviceRestore { instance_id: d.instance_id.clone(), name: d.name.clone() });
                         }
@@ -2049,12 +2103,12 @@ impl App {
                     }
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new("网络 RSS").size(13.0).strong().color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("网络 RSS")).size(13.0).strong().color(TEXT));
                 if snap.device_view.adapters.is_empty() {
-                    ui.label(RichText::new("未发现支持 RSS 的网络适配器。").size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("未发现支持 RSS 的网络适配器。")).size(11.5).color(MUTED));
                 } else {
                     egui::Grid::new("int-rss-grid").num_columns(4).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
-                        for t in ["适配器", "状态", "起始核心", "最大处理器"] {
+                        for t in [crate::i18n::tr("适配器"), crate::i18n::tr("状态"), crate::i18n::tr("起始核心"), crate::i18n::tr("最大处理器")] {
                             ui.label(RichText::new(t).size(11.0).strong().color(MUTED));
                         }
                         ui.end_row();
@@ -2066,7 +2120,7 @@ impl App {
                             {
                                 int_adapter = Some(a.id.clone());
                             }
-                            ui.label(RichText::new(if a.connected { "已连接" } else { "未连接" }).size(12.0).color(if a.connected { TEXT } else { MUTED }));
+                            ui.label(RichText::new(if a.connected { crate::i18n::tr("已连接") } else { crate::i18n::tr("未连接") }).size(12.0).color(if a.connected { TEXT } else { MUTED }));
                             ui.label(RichText::new(a.base_processor.map(|v| v.to_string()).unwrap_or_else(|| "—".into())).size(12.0).color(TEXT));
                             ui.label(RichText::new(a.max_processors.map(|v| v.to_string()).unwrap_or_else(|| "—".into())).size(12.0).color(TEXT));
                             ui.end_row();
@@ -2075,23 +2129,23 @@ impl App {
                 }
                 let picked_ad = snap.device_view.adapters.iter().find(|a| int_adapter.as_deref() == Some(a.id.as_str())).cloned();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("RSS 起始").size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("RSS 起始")).size(11.5).color(MUTED));
                     ui.add(egui::TextEdit::singleline(&mut rss_base).desired_width(52.0));
-                    ui.label(RichText::new("最大").size(11.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("最大")).size(11.5).color(MUTED));
                     ui.add(egui::TextEdit::singleline(&mut rss_max).desired_width(52.0));
-                    if ui.add_enabled(picked_ad.is_some(), small_button("应用 RSS 到所选")).clicked() {
+                    if ui.add_enabled(picked_ad.is_some(), small_button(crate::i18n::tr("应用 RSS 到所选"))).clicked() {
                         if let Some(a) = &picked_ad {
                             match rss_base.trim().parse::<i64>() {
                                 Ok(base) => {
                                     let max_txt = rss_max.trim();
                                     let max = if max_txt.is_empty() { None } else { max_txt.parse::<i64>().ok() };
                                     if !max_txt.is_empty() && max.is_none() {
-                                        rss_err = Some("RSS 起始核心与最大处理器必须是整数。".to_string());
+                                        rss_err = Some(crate::i18n::tr("RSS 起始核心与最大处理器必须是整数。").to_string());
                                     } else {
                                         local_confirm = Some(Confirm::ApplyRss { adapter_id: a.id.clone(), name: a.name.clone(), base, max });
                                     }
                                 }
-                                Err(_) => rss_err = Some("RSS 起始核心与最大处理器必须是整数。".to_string()),
+                                Err(_) => rss_err = Some(crate::i18n::tr("RSS 起始核心与最大处理器必须是整数。").to_string()),
                             }
                         }
                     }
@@ -2099,17 +2153,17 @@ impl App {
                         ui.label(RichText::new(e).size(11.5).color(WARN));
                     }
                 });
-                ui.label(RichText::new("存储控制器始终只读。外部写入的中断/MSI 值不会被删除；设备变更会自动保存备份。").size(11.5).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("存储控制器始终只读。外部写入的中断/MSI 值不会被删除；设备变更会自动保存备份。")).size(11.5).color(MUTED));
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("实时每核心计数（随采样刷新）").size(13.0).strong().color(TEXT));
+            ui.label(RichText::new(crate::i18n::tr("实时每核心计数（随采样刷新）")).size(13.0).strong().color(TEXT));
             Frame::none().fill(PANEL).rounding(Rounding::same(10.0)).inner_margin(Margin::symmetric(14.0, 8.0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if rows.is_empty() {
-                    ui.label(RichText::new("尚未采集到中断数据，等待下一次采样…").size(12.5).color(MUTED));
+                    ui.label(RichText::new(crate::i18n::tr("尚未采集到中断数据，等待下一次采样…")).size(12.5).color(MUTED));
                 }
                 egui::Grid::new("intr-rows").num_columns(5).spacing([22.0, 4.0]).show(ui, |ui| {
-                    for t in ["CPU", "负载", "DPC 时间", "ISR 时间", "中断 / 秒"] {
+                    for t in ["CPU".to_string(), crate::i18n::tr("负载"), crate::i18n::tr("DPC 时间"), crate::i18n::tr("ISR 时间"), crate::i18n::tr("中断 / 秒")] {
                         ui.add_sized([90.0, 18.0], egui::Label::new(RichText::new(t).size(11.0).strong().color(MUTED)));
                     }
                     ui.end_row();
@@ -2138,7 +2192,7 @@ impl App {
 
     fn parse_int_mask(text: &str) -> Option<u64> {
         let t = text.trim();
-        if t.is_empty() || t == "0" || t == "默认" {
+        if t.is_empty() || t == "0" || t == DEFAULT_MASK_WORD {
             return Some(0);
         }
         let upper = t.to_uppercase();
@@ -2157,10 +2211,10 @@ impl App {
 
     fn role_label(class: &str, role: Option<&str>) -> String {
         match role {
-            Some("Gpu") => "显卡".to_string(),
+            Some("Gpu") => crate::i18n::tr("显卡").to_string(),
             Some("Usb") => "USB".to_string(),
-            Some("Network") => "网络".to_string(),
-            Some("Audio") => "音频".to_string(),
+            Some("Network") => crate::i18n::tr("网络").to_string(),
+            Some("Audio") => crate::i18n::tr("音频").to_string(),
             _ => class.to_string(),
         }
     }
@@ -2168,7 +2222,7 @@ impl App {
     // ---------------- settings ----------------
 
     fn page_settings(&mut self, ui: &mut Ui, snap: &Snapshot, tx: &Sender<Cmd>) {
-        self.page_header(ui, PAGE_COPY[8].0, PAGE_COPY[8].1, PAGE_COPY[8].2);
+        self.page_header(ui, PAGE_COPY[8].0, crate::i18n::tr(PAGE_COPY[8].1), crate::i18n::tr(PAGE_COPY[8].2));
         if !self.poll_loaded {
             self.poll_loaded = true;
             let poll = snap.settings.data.get("pollingIntervalMs").and_then(|v| v.as_u64()).unwrap_or(1200);
@@ -2180,24 +2234,41 @@ impl App {
             self.startup_enabled = snap.startup.enabled;
             self.startup_resume = snap.startup.resume;
         }
+        let tray_sig = format!(
+            "{}|{}|{}",
+            snap.settings.bool_of("closeToTray", true),
+            snap.settings.bool_of("showTrayIcon", true),
+            snap.settings.str_of("language", "system")
+        );
+        if tray_sig != self.tray_sig {
+            self.tray_sig = tray_sig;
+            self.close_to_tray = snap.settings.bool_of("closeToTray", true);
+            self.show_tray_icon = snap.settings.bool_of("showTrayIcon", true);
+            self.lang_pref = crate::i18n::normalize_pref(&snap.settings.str_of("language", "system")).to_string();
+        }
         let tx2 = tx.clone();
         let mut off = self.scroll_settings;
         let mut poll_text = self.poll_text.clone();
         let mut startup_enabled = self.startup_enabled;
         let mut startup_resume = self.startup_resume;
+        let mut close_to_tray = self.close_to_tray;
+        let mut show_tray_icon = self.show_tray_icon;
+        let mut lang_pref = self.lang_pref.clone();
         let mut import_req: Option<String> = None;
         let mut local_confirm: Option<Confirm> = None;
         let mut poll_apply: Option<u32> = None;
         let mut startup_apply = false;
+        let mut tray_apply = false;
+        let mut lang_apply = false;
         capsule_scroll(ui, "settings-scroll", &mut off, |ui| {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("关于").size(14.0).strong().color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("关于")).size(14.0).strong().color(TEXT));
                 egui::Grid::new("about-grid").num_columns(2).spacing([18.0, 5.0]).show(ui, |ui| {
                     for (k, v) in [
-                        ("版本", format!("YGY Process Scheduler {}", crate::store::APP_VERSION)),
-                        ("权限", if snap.admin { "管理员：是".to_string() } else { "管理员：否（部分微调与规则需要以管理员身份运行）".to_string() }),
-                        ("数据目录", snap.data_dir.clone()),
+                        (crate::i18n::tr("版本"), format!("YGY Process Scheduler {}", crate::store::APP_VERSION)),
+                        (crate::i18n::tr("权限"), if snap.admin { crate::i18n::tr("管理员：是").to_string() } else { crate::i18n::tr("管理员：否（部分微调与规则需要以管理员身份运行）").to_string() }),
+                        (crate::i18n::tr("数据目录"), snap.data_dir.clone()),
                     ] {
                         ui.label(RichText::new(k).size(12.0).color(MUTED));
                         ui.add(egui::Label::new(RichText::new(v).size(12.5).color(TEXT)).wrap());
@@ -2208,9 +2279,9 @@ impl App {
             ui.add_space(8.0);
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("当前用户登录后启动").size(14.0).strong().color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("当前用户登录后启动")).size(14.0).strong().color(TEXT));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("登录 Windows 后自动启动 YGY").size(12.5).color(TEXT));
+                    ui.label(RichText::new(crate::i18n::tr("登录 Windows 后自动启动 YGY")).size(12.5).color(TEXT));
                     if toggle_switch(ui, startup_enabled).clicked() {
                         startup_enabled = !startup_enabled;
                         if !startup_enabled {
@@ -2218,86 +2289,142 @@ impl App {
                         }
                     }
                     ui.add_space(14.0);
-                    ui.label(RichText::new("同时启用已保存的调度规则").size(12.5).color(if startup_enabled { TEXT } else { Color32::from_rgb(0x6f, 0x6f, 0x76) }));
+                    ui.label(RichText::new(crate::i18n::tr("同时启用已保存的调度规则")).size(12.5).color(if startup_enabled { TEXT } else { Color32::from_rgb(0x6f, 0x6f, 0x76) }));
                     let resp = ui.add_enabled_ui(startup_enabled, |ui| toggle_switch(ui, startup_resume)).inner;
                     if resp.clicked() {
                         startup_resume = !startup_resume;
                     }
                     ui.add_space(10.0);
-                    if ui.add(primary_button("应用启动设置")).clicked() {
+                    if ui.add(primary_button(crate::i18n::tr("应用启动设置"))).clicked() {
                         startup_apply = true;
                     }
                 });
                 let note = if snap.startup.other {
-                    "启动项当前指向其他位置，应用后更新为当前程序。".to_string()
+                    crate::i18n::tr("启动项当前指向其他位置，应用后更新为当前程序。").to_string()
                 } else if snap.startup.enabled {
-                    "已登记登录启动；Windows 可能在“启动应用”设置里单独禁用它。".to_string()
+                    crate::i18n::tr("已登记登录启动；Windows 可能在“启动应用”设置里单独禁用它。").to_string()
                 } else {
-                    "当前未登记登录启动。".to_string()
+                    crate::i18n::tr("当前未登记登录启动。").to_string()
                 };
                 ui.label(RichText::new(note).size(11.5).color(MUTED));
             });
             ui.add_space(8.0);
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("采样与数据").size(14.0).strong().color(TEXT));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("采样间隔 (ms)").size(12.5).color(TEXT));
-                    ui.add(egui::TextEdit::singleline(&mut poll_text).desired_width(90.0));
-                    if ui.add(small_button("应用")).clicked() {
-                        if let Ok(ms) = poll_text.trim().parse::<u32>() {
-                            poll_apply = Some(ms);
-                        }
-                    }
-                    if ui.add(small_button("立即采样")).clicked() {
-                        let _ = tx2.send(Cmd::SampleNow);
-                    }
-                    ui.label(RichText::new("实际采样 700–2000 ms，界面每 250 ms 刷新。").size(11.5).color(MUTED));
-                });
-                ui.add_space(4.0);
+                ui.label(RichText::new(crate::i18n::tr("窗口与托盘")).size(14.0).strong().color(TEXT));
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(small_button("打开数据目录")).clicked() {
-                        let _ = tx2.send(Cmd::OpenDataDir);
+                    ui.label(RichText::new(crate::i18n::tr("关闭主窗口时最小化到系统托盘")).size(12.5).color(TEXT));
+                    if toggle_switch(ui, close_to_tray).clicked() {
+                        close_to_tray = !close_to_tray;
                     }
-                    if ui.add(small_button("编辑设置文件")).clicked() {
-                        let _ = tx2.send(Cmd::OpenSettingsFile);
+                    ui.add_space(14.0);
+                    ui.label(RichText::new(crate::i18n::tr("显示系统托盘图标")).size(12.5).color(TEXT));
+                    if toggle_switch(ui, show_tray_icon).clicked() {
+                        show_tray_icon = !show_tray_icon;
                     }
-                    if ui.add(small_button("导出设置")).clicked() {
-                        let _ = tx2.send(Cmd::ExportSettings);
-                    }
-                    if ui.add(small_button("导入设置")).clicked() {
-                        import_req = winapi::pick_file("选择 YGY 设置备份", &[("JSON", "*.json"), ("所有文件", "*.*")], Some("json"));
-                    }
-                    if ui.add(small_button("刷新微调状态")).clicked() {
-                        let _ = tx2.send(Cmd::RefreshTweaks);
-                    }
-                    if ui.add(small_button("重置设置")).clicked() {
-                        local_confirm = Some(Confirm::ResetSettings);
-                    }
-                    if ui.add(small_button("退出并恢复")).clicked() {
-                        local_confirm = Some(Confirm::Quit);
+                    ui.add_space(10.0);
+                    if ui.add(primary_button(crate::i18n::tr("应用托盘设置"))).clicked() {
+                        tray_apply = true;
                     }
                 });
-                ui.label(RichText::new("退出并恢复会停止调度、还原全部由 YGY 写入的进程/微调/电源/睡眠设置后退出。").size(11.5).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("关闭主窗口后程序继续在托盘运行；可从托盘图标重新打开主窗口、启动或暂停调度、退出并恢复。")).size(11.5).color(MUTED));
             });
             ui.add_space(8.0);
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("调度说明").size(14.0).strong().color(TEXT));
-                ui.label(RichText::new("• 规则按 EXE 精确匹配或通配符匹配；完整路径优先于文件名，“始终”优先于前台/后台。").size(12.0).color(MUTED));
-                ui.label(RichText::new("• CPU 分配使用 Windows CPU Sets（软）或亲和性掩码（硬）；优先级、内存优先级、I/O 优先级、效率模式均通过 Win32 进程 API 设置。").size(12.0).color(MUTED));
-                ui.label(RichText::new("• 停止调度、退出程序或规则失效时，YGY 会把仍保持 YGY 写入值的字段恢复为原值。").size(12.0).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("语言")).size(14.0).strong().color(TEXT));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(crate::i18n::tr("界面语言")).size(12.5).color(TEXT));
+                    let current_label = match lang_pref.as_str() {
+                        "zh" => crate::i18n::tr("简体中文"),
+                        "en" => "English".to_string(),
+                        _ => crate::i18n::tr("跟随系统"),
+                    };
+                    egui::ComboBox::from_id_source("settings-language")
+                        .selected_text(current_label)
+                        .width(160.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut lang_pref, "system".to_string(), crate::i18n::tr("跟随系统"));
+                            ui.selectable_value(&mut lang_pref, "zh".to_string(), crate::i18n::tr("简体中文"));
+                            ui.selectable_value(&mut lang_pref, "en".to_string(), "English".to_string());
+                        });
+                    ui.add_space(10.0);
+                    if ui.add(primary_button(crate::i18n::tr("应用"))).clicked() {
+                        lang_apply = true;
+                    }
+                });
+                ui.label(RichText::new(crate::i18n::tr("默认跟随 Windows 显示语言；切换后界面立即更新。")).size(11.5).color(MUTED));
+            });
+            ui.add_space(8.0);
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(crate::i18n::tr("采样与数据")).size(14.0).strong().color(TEXT));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(crate::i18n::tr("采样间隔 (ms)")).size(12.5).color(TEXT));
+                    ui.add(egui::TextEdit::singleline(&mut poll_text).desired_width(90.0));
+                    if ui.add(small_button(crate::i18n::tr("应用"))).clicked() {
+                        if let Ok(ms) = poll_text.trim().parse::<u32>() {
+                            poll_apply = Some(ms);
+                        }
+                    }
+                    if ui.add(small_button(crate::i18n::tr("立即采样"))).clicked() {
+                        let _ = tx2.send(Cmd::SampleNow);
+                    }
+                    ui.label(RichText::new(crate::i18n::tr("实际采样 700–2000 ms，界面每 250 ms 刷新。")).size(11.5).color(MUTED));
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(small_button(crate::i18n::tr("打开数据目录"))).clicked() {
+                        let _ = tx2.send(Cmd::OpenDataDir);
+                    }
+                    if ui.add(small_button(crate::i18n::tr("编辑设置文件"))).clicked() {
+                        let _ = tx2.send(Cmd::OpenSettingsFile);
+                    }
+                    if ui.add(small_button(crate::i18n::tr("导出设置"))).clicked() {
+                        let _ = tx2.send(Cmd::ExportSettings);
+                    }
+                    if ui.add(small_button(crate::i18n::tr("导入设置"))).clicked() {
+                        import_req = winapi::pick_file(crate::i18n::tr("选择 YGY 设置备份"), &[("JSON", "*.json"), (crate::i18n::tr("所有文件").as_str(), "*.*")], Some("json"));
+                    }
+                    if ui.add(small_button(crate::i18n::tr("刷新微调状态"))).clicked() {
+                        let _ = tx2.send(Cmd::RefreshTweaks);
+                    }
+                    if ui.add(small_button(crate::i18n::tr("重置设置"))).clicked() {
+                        local_confirm = Some(Confirm::ResetSettings);
+                    }
+                    if ui.add(small_button(crate::i18n::tr("退出并恢复"))).clicked() {
+                        local_confirm = Some(Confirm::Quit);
+                    }
+                });
+                ui.label(RichText::new(crate::i18n::tr("退出并恢复会停止调度、还原全部由 YGY 写入的进程/微调/电源/睡眠设置后退出。")).size(11.5).color(MUTED));
+            });
+            ui.add_space(8.0);
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(crate::i18n::tr("调度说明")).size(14.0).strong().color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("• 规则按 EXE 精确匹配或通配符匹配；完整路径优先于文件名，“始终”优先于前台/后台。")).size(12.0).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("• CPU 分配使用 Windows CPU Sets（软）或亲和性掩码（硬）；优先级、内存优先级、I/O 优先级、效率模式均通过 Win32 进程 API 设置。")).size(12.0).color(MUTED));
+                ui.label(RichText::new(crate::i18n::tr("• 停止调度、退出程序或规则失效时，YGY 会把仍保持 YGY 写入值的字段恢复为原值。")).size(12.0).color(MUTED));
             });
         });
         self.scroll_settings = off;
         self.poll_text = poll_text;
         self.startup_enabled = startup_enabled;
         self.startup_resume = startup_resume;
+        self.close_to_tray = close_to_tray;
+        self.show_tray_icon = show_tray_icon;
+        self.lang_pref = lang_pref.clone();
         if let Some(ms) = poll_apply {
             let _ = tx.send(Cmd::SetPollInterval(ms));
         }
         if startup_apply {
             let _ = tx.send(Cmd::SetStartup { enabled: startup_enabled, resume: startup_enabled && startup_resume });
+        }
+        if tray_apply {
+            let _ = tx.send(Cmd::SetTraySettings { close_to_tray, show_tray_icon });
+        }
+        if lang_apply {
+            let _ = tx.send(Cmd::SetLanguage(lang_pref));
         }
         if let Some(path) = import_req {
             let _ = tx.send(Cmd::ImportSettings(path));
@@ -2314,47 +2441,47 @@ impl App {
         let (title, body, ok_label) = match &confirm {
             Confirm::Tweak { label, enabled, .. } => (
                 label.clone(),
-                format!("此项会修改系统或驱动设置，可能需要重启设备或系统。\n确定要{}“{}”吗？", if *enabled { "开启" } else { "关闭" }, label),
-                if *enabled { "确认开启".to_string() } else { "确认关闭".to_string() },
+                if crate::i18n::en() { format!("This changes system or driver settings and may require a device or system restart.\n{} “{}”?", if *enabled { crate::i18n::tr("开启") } else { crate::i18n::tr("关闭") }, label) } else { format!("此项会修改系统或驱动设置，可能需要重启设备或系统。\n确定要{}“{}”吗？", if *enabled { crate::i18n::tr("开启") } else { crate::i18n::tr("关闭") }, label) },
+                if *enabled { crate::i18n::tr("确认开启").to_string() } else { crate::i18n::tr("确认关闭").to_string() },
             ),
-            Confirm::DeleteRule { target, .. } => ("删除规则".to_string(), format!("删除 {} 的规则？", target), "删除".to_string()),
-            Confirm::DeleteMask { name, .. } => ("删除掩码".to_string(), format!("删除核心掩码 {}？", name), "删除".to_string()),
-            Confirm::DeletePowerPlan { name, .. } => ("删除电源计划".to_string(), format!("删除电源计划 {}？此操作不可撤销。", name), "删除".to_string()),
-            Confirm::RuleSave { rule, .. } => ("高优先级".to_string(), format!("高优先级可能影响系统响应。\n确定保存 {} 的高优先级规则吗？", rule.target), "保存".to_string()),
-            Confirm::RestoreAllTweaks => ("还原全部微调".to_string(), "还原所有由 YGY 写入且尚未还原的系统微调？".to_string(), "还原".to_string()),
-            Confirm::Quit => ("退出并恢复".to_string(), "退出 YGY 并还原本会话所做的调整？".to_string(), "退出".to_string()),
-            Confirm::ResetSettings => ("重置设置".to_string(), "重置所有设置为默认值？不会删除规则或掩码。".to_string(), "重置".to_string()),
+            Confirm::DeleteRule { target, .. } => (crate::i18n::tr("删除规则").to_string(), if crate::i18n::en() { format!("Delete the rule for {}?", target) } else { format!("删除 {} 的规则？", target) }, crate::i18n::tr("删除").to_string()),
+            Confirm::DeleteMask { name, .. } => (crate::i18n::tr("删除掩码").to_string(), if crate::i18n::en() { format!("Delete core mask {}?", name) } else { format!("删除核心掩码 {}？", name) }, crate::i18n::tr("删除").to_string()),
+            Confirm::DeletePowerPlan { name, .. } => (crate::i18n::tr("删除电源计划").to_string(), if crate::i18n::en() { format!("Delete power plan {}? This cannot be undone.", name) } else { format!("删除电源计划 {}？此操作不可撤销。", name) }, crate::i18n::tr("删除").to_string()),
+            Confirm::RuleSave { rule, .. } => (crate::i18n::tr("高优先级").to_string(), if crate::i18n::en() { format!("High priority may affect system responsiveness.\nSave the High priority rule for {}?", rule.target) } else { format!("高优先级可能影响系统响应。\n确定保存 {} 的高优先级规则吗？", rule.target) }, crate::i18n::tr("保存").to_string()),
+            Confirm::RestoreAllTweaks => (crate::i18n::tr("还原全部微调").to_string(), crate::i18n::tr("还原所有由 YGY 写入且尚未还原的系统微调？").to_string(), crate::i18n::tr("还原").to_string()),
+            Confirm::Quit => (crate::i18n::tr("退出并恢复").to_string(), crate::i18n::tr("退出 YGY 并还原本会话所做的调整？").to_string(), crate::i18n::tr("退出").to_string()),
+            Confirm::ResetSettings => (crate::i18n::tr("重置设置").to_string(), crate::i18n::tr("重置所有设置为默认值？不会删除规则或掩码。").to_string(), crate::i18n::tr("重置").to_string()),
             Confirm::DeviceAffinity { name, mask, .. } => (
-                "设置中断核心".to_string(),
+                crate::i18n::tr("设置中断核心").to_string(),
                 if *mask == 0 {
-                    format!("清除 {} 的固定中断核心（恢复驱动默认）并重启设备？", name)
+                    if crate::i18n::en() { format!("Clear the fixed interrupt core for {} (restore driver default) and restart the device?", name) } else { format!("清除 {} 的固定中断核心（恢复驱动默认）并重启设备？", name) }
                 } else {
-                    format!("修改 {} 的中断核心（掩码 0x{:X}）并重启设备？", name, mask)
+                    if crate::i18n::en() { format!("Set the interrupt core for {} (mask 0x{:X}) and restart the device?", name, mask) } else { format!("修改 {} 的中断核心（掩码 0x{:X}）并重启设备？", name, mask) }
                 },
-                "应用".to_string(),
+                crate::i18n::tr("应用").to_string(),
             ),
             Confirm::DeviceMsi { name, enabled, .. } => (
-                "切换 MSI".to_string(),
-                format!("{} {} 的 MSI 并重启设备？", if *enabled { "开启" } else { "关闭" }, name),
-                "应用".to_string(),
+                crate::i18n::tr("切换 MSI").to_string(),
+                if crate::i18n::en() { format!("{} MSI for {} and restart the device?", if *enabled { crate::i18n::tr("开启") } else { crate::i18n::tr("关闭") }, name) } else { format!("{} {} 的 MSI 并重启设备？", if *enabled { crate::i18n::tr("开启") } else { crate::i18n::tr("关闭") }, name) },
+                crate::i18n::tr("应用").to_string(),
             ),
             Confirm::DeviceEnabled { name, enabled, .. } => (
-                "设备开关".to_string(),
-                format!("{} {}？", if *enabled { "启用" } else { "禁用" }, name),
-                if *enabled { "启用".to_string() } else { "禁用".to_string() },
+                crate::i18n::tr("设备开关").to_string(),
+                format!("{} {}？", if *enabled { crate::i18n::tr("启用") } else { crate::i18n::tr("禁用") }, name),
+                if *enabled { crate::i18n::tr("启用").to_string() } else { crate::i18n::tr("禁用").to_string() },
             ),
-            Confirm::DeviceRestore { name, .. } => ("还原设备".to_string(), format!("还原 {} 的中断/MSI 设置？", name), "还原".to_string()),
-            Confirm::DevicesRestoreAll => ("还原全部".to_string(), "还原所有由 YGY 写入的设备中断/RSS 设置？".to_string(), "还原".to_string()),
+            Confirm::DeviceRestore { name, .. } => (crate::i18n::tr("还原设备").to_string(), if crate::i18n::en() { format!("Restore interrupt/MSI settings for {}?", name) } else { format!("还原 {} 的中断/MSI 设置？", name) }, crate::i18n::tr("还原").to_string()),
+            Confirm::DevicesRestoreAll => (crate::i18n::tr("还原全部").to_string(), crate::i18n::tr("还原所有由 YGY 写入的设备中断/RSS 设置？").to_string(), crate::i18n::tr("还原").to_string()),
             Confirm::ApplyLayout { restart } => (
-                "应用建议布局".to_string(),
+                crate::i18n::tr("应用建议布局").to_string(),
                 if *restart {
-                    "写入设备中断配置并重启受影响设备？显卡可能黑屏几秒，USB 设备和网络可能会中断几秒钟。".to_string()
+                    crate::i18n::tr("写入设备中断配置并重启受影响设备？显卡可能黑屏几秒，USB 设备和网络可能会中断几秒钟。").to_string()
                 } else {
-                    "写入设备中断配置？更改将在下次 Windows 重启后生效。".to_string()
+                    crate::i18n::tr("写入设备中断配置？更改将在下次 Windows 重启后生效。").to_string()
                 },
-                "应用布局".to_string(),
+                crate::i18n::tr("应用布局").to_string(),
             ),
-            Confirm::ApplyRss { name, .. } => ("应用 RSS".to_string(), format!("修改 {} 的 RSS 并重启网卡？", name), "应用".to_string()),
+            Confirm::ApplyRss { name, .. } => (crate::i18n::tr("应用 RSS").to_string(), if crate::i18n::en() { format!("Change RSS for {} and restart the adapter?", name) } else { format!("修改 {} 的 RSS 并重启网卡？", name) }, crate::i18n::tr("应用").to_string()),
         };
         let mut decision: Option<bool> = None;
         egui::Window::new(title)
@@ -2369,7 +2496,7 @@ impl App {
                     if ui.add(primary_button(&ok_label)).clicked() {
                         decision = Some(true);
                     }
-                    if ui.add(small_button("取消")).clicked() {
+                    if ui.add(small_button(crate::i18n::tr("取消"))).clicked() {
                         decision = Some(false);
                     }
                 });
@@ -2459,7 +2586,8 @@ impl App {
                     ui.label(RichText::new("YGY").size(15.0).strong().color(TEXT));
                     // centered capsule nav
                     let avail = ui.available_width();
-                    let nav_w: f32 = PAGES.iter().map(|p| p.chars().count() as f32 * 12.0 + 24.0).sum::<f32>() + 12.0;
+                    let page_names: Vec<String> = PAGES.iter().map(|p| crate::i18n::tr(*p)).collect();
+                    let nav_w: f32 = page_names.iter().map(|p| p.chars().count() as f32 * 12.0 + 24.0).sum::<f32>() + 12.0;
                     let right_w = 130.0;
                     let left_w = 74.0;
                     let pad = ((avail - nav_w - right_w - left_w) / 2.0 + left_w).max(6.0);
@@ -2467,9 +2595,9 @@ impl App {
                     Frame::none().fill(Color32::from_rgb(0x0c, 0x0c, 0x0d)).rounding(Rounding::same(18.0)).inner_margin(Margin::symmetric(5.0, 4.0)).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            for (i, name) in PAGES.iter().enumerate() {
+                            for (i, name) in page_names.iter().enumerate() {
                                 let active = self.page == i;
-                                let btn = egui::Button::new(RichText::new(*name).size(12.0).color(if active { Color32::from_rgb(0x11, 0x11, 0x12) } else { Color32::from_rgb(0xdd, 0xdd, 0xe2) }))
+                                let btn = egui::Button::new(RichText::new(name.as_str()).size(12.0).color(if active { Color32::from_rgb(0x11, 0x11, 0x12) } else { Color32::from_rgb(0xdd, 0xdd, 0xe2) }))
                                     .fill(if active { Color32::from_rgb(0xf1, 0xf1, 0xf2) } else { Color32::TRANSPARENT })
                                     .rounding(Rounding::same(14.0))
                                     .stroke(Stroke::NONE)
@@ -2487,7 +2615,7 @@ impl App {
                                 let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                                 let live = snap.tick_count > 0;
                                 ui.painter().circle_filled(r.center(), 3.2, if live { GOOD } else { Color32::from_rgb(0x77, 0x77, 0x7e) });
-                                ui.label(RichText::new(if live { "本机已连接" } else { "准备连接" }).size(11.0).strong().color(if live { TEXT } else { MUTED }));
+                                ui.label(RichText::new(if live { crate::i18n::tr("本机已连接") } else { crate::i18n::tr("准备连接") }).size(11.0).strong().color(if live { TEXT } else { MUTED }));
                             });
                         });
                     });
@@ -2522,11 +2650,11 @@ impl App {
     }
 }
 
-fn prio_label(index: usize) -> &'static str {
+fn prio_label(index: usize) -> String {
     if index == 0 {
-        "不改"
+        crate::i18n::tr("不改")
     } else {
-        PRIORITIES[index - 1].0
+        PRIORITIES[index - 1].0.to_string()
     }
 }
 
@@ -2555,7 +2683,7 @@ fn tweak_card(ui: &mut Ui, t: &TweakStatus, pending_id: Option<&str>) -> Option<
                         ui.painter().circle_filled(r.center(), 4.5, color);
                         ui.label(RichText::new(&t.label).size(14.0).strong().color(TEXT));
                         if pending_id.is_some() {
-                            ui.label(RichText::new("已写入 · 可还原").size(11.0).color(ACCENT));
+                            ui.label(RichText::new(crate::i18n::tr("已写入 · 可还原")).size(11.0).color(ACCENT));
                         }
                     });
                     ui.add_space(1.0);
@@ -2568,7 +2696,7 @@ fn tweak_card(ui: &mut Ui, t: &TweakStatus, pending_id: Option<&str>) -> Option<
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if t.guided {
-                        let btn = egui::Button::new(RichText::new("打开设置").size(12.5).strong().color(TEXT))
+                        let btn = egui::Button::new(RichText::new(crate::i18n::tr("打开设置")).size(12.5).strong().color(TEXT))
                             .fill(Color32::from_rgb(0x2c, 0x2c, 0x30))
                             .rounding(Rounding::same(15.0))
                             .min_size(vec2(92.0, 30.0));
@@ -2577,10 +2705,10 @@ fn tweak_card(ui: &mut Ui, t: &TweakStatus, pending_id: Option<&str>) -> Option<
                         }
                     } else {
                         let sw = toggle_switch(ui, t.enabled);
-                        ui.label(RichText::new(if t.enabled { "开" } else { "关" }).size(12.0).color(MUTED));
+                        ui.label(RichText::new(if t.enabled { crate::i18n::tr("开") } else { crate::i18n::tr("关") }).size(12.0).color(MUTED));
                         ui.add_space(4.0);
                         if let Some(id) = pending_id {
-                            if ui.add(small_button("还原")).clicked() {
+                            if ui.add(small_button(crate::i18n::tr("还原"))).clicked() {
                                 action = Some(TweakAction::Restore(id.to_string()));
                             }
                             ui.add_space(4.0);
@@ -2599,6 +2727,23 @@ fn tweak_card(ui: &mut Ui, t: &TweakStatus, pending_id: Option<&str>) -> Option<
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_snapshot();
+        if self.hide_after > 0 {
+            self.hide_after -= 1;
+            if self.hide_after == 0 {
+                crate::tray::hide_window();
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let close_to_tray = self.snap.settings.bool_of("closeToTray", true);
+            let show_icon = self.snap.settings.bool_of("showTrayIcon", true);
+            if close_to_tray && show_icon {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                let _ = self.tx.send(Cmd::HideToTray);
+            } else {
+                let _ = self.tx.send(Cmd::QuitAndRestore);
+            }
+        }
         let now = ctx.input(|i| i.time);
         if self.snap.toast_seq != self.toast_seen {
             self.toast_seen = self.snap.toast_seq;

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "2.0.5";
+pub const APP_VERSION: &str = "2.0.6";
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -50,7 +50,7 @@ pub fn read_json(path: &Path) -> Option<Value> {
 
 pub fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("无法创建目录 {}：{e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| if crate::i18n::en() { format!("Cannot create directory {}: {e}", parent.display()) } else { format!("无法创建目录 {}：{e}", parent.display()) })?;
     }
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     let tmp = path.with_file_name(format!(
@@ -58,10 +58,10 @@ pub fn write_json(path: &Path, value: &Value) -> Result<(), String> {
         std::process::id(),
         ID_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::write(&tmp, text.as_bytes()).map_err(|e| format!("写入失败：{e}"))?;
+    fs::write(&tmp, text.as_bytes()).map_err(|e| (if crate::i18n::en() { format!("Write failed: {e}") } else { format!("写入失败：{e}") }))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        format!("保存 {} 失败：{e}", path.display())
+        if crate::i18n::en() { format!("Failed to save {}: {e}", path.display()) } else { format!("保存 {} 失败：{e}", path.display()) }
     })
 }
 
@@ -163,7 +163,7 @@ pub fn default_settings() -> Value {
         "clearMasksOnClose": true,
         "useDarkTheme": true,
         "hasUserThemePreference": true,
-        "language": "zh-CN",
+        "language": "system",
         "enableAutomaticUpdateChecks": true,
         "lastUpdateCheckUtc": null,
         "includePrereleaseUpdates": false,
@@ -222,7 +222,7 @@ impl Settings {
                     }
                 }
             } else {
-                error = "设置文件格式无效，已恢复默认值".to_string();
+                error = crate::i18n::tr("设置文件格式无效，已恢复默认值").to_string();
             }
         }
         Settings { data: merged, path, error }
@@ -397,11 +397,11 @@ pub fn ensure_builtin_masks(masks: &mut Vec<Mask>, cores: &[crate::winapi::CpuCo
         }
     };
     let mut changed = false;
-    let builtins: [(&str, &str, Vec<String>, bool); 2] = [
-        ("All Cores", "使用全部可用逻辑 CPU", available.clone(), true),
+    let builtins: [(&str, String, Vec<String>, bool); 2] = [
+        ("All Cores", crate::i18n::tr("使用全部可用逻辑 CPU"), available.clone(), true),
         (
             "No Core 0",
-            "避开处理器组 0 的逻辑 CPU 0",
+            crate::i18n::tr("避开处理器组 0 的逻辑 CPU 0"),
             available.iter().filter(|t| t.as_str() != "G0:0" && t.as_str() != "G1:0").cloned().collect(),
             false,
         ),
@@ -499,18 +499,18 @@ pub fn startup_set(enabled: bool, resume: bool) -> Result<(), String> {
     use winreg::RegKey;
     let key = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
-        .map_err(|e| format!("无法打开启动项注册表：{e}"))?;
+        .map_err(|e| (if crate::i18n::en() { format!("Cannot open startup registry key: {e}") } else { format!("无法打开启动项注册表：{e}") }))?;
     if enabled {
         let command = startup_command(resume);
         if command.len() > 259 {
-            return Err("启动命令过长，请将程序放到更短的路径".to_string());
+            return Err(crate::i18n::tr("启动命令过长，请将程序放到更短的路径").to_string());
         }
-        key.set_value(RUN_VALUE, &command).map_err(|e| format!("写入启动项失败：{e}"))
+        key.set_value(RUN_VALUE, &command).map_err(|e| (if crate::i18n::en() { format!("Failed to write startup entry: {e}") } else { format!("写入启动项失败：{e}") }))
     } else {
         match key.delete_value(RUN_VALUE) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("删除启动项失败：{e}")),
+            Err(e) => Err((if crate::i18n::en() { format!("Failed to delete startup entry: {e}") } else { format!("删除启动项失败：{e}") })),
         }
     }
 }

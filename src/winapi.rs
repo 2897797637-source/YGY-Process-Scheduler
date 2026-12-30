@@ -181,16 +181,16 @@ pub struct OpenFileNameW {
 }
 
 /// Native "open file" dialog. `filter` is a list of (label, pattern) pairs.
-pub fn pick_file(title: &str, filter: &[(&str, &str)], def_ext: Option<&str>) -> Option<String> {
+pub fn pick_file(title: impl AsRef<str>, filter: &[(impl AsRef<str>, impl AsRef<str>)], def_ext: Option<&str>) -> Option<String> {
     let mut filter_utf16: Vec<u16> = Vec::new();
     for (label, pattern) in filter {
-        filter_utf16.extend(label.encode_utf16());
+        filter_utf16.extend(label.as_ref().encode_utf16());
         filter_utf16.push(0);
-        filter_utf16.extend(pattern.encode_utf16());
+        filter_utf16.extend(pattern.as_ref().encode_utf16());
         filter_utf16.push(0);
     }
     filter_utf16.push(0);
-    let wtitle = wide(title);
+    let wtitle = wide(title.as_ref());
     let wext = def_ext.map(wide);
     let mut file_buf = vec![0u16; 32768];
     let mut title_buf = vec![0u16; 1024];
@@ -422,12 +422,12 @@ pub fn basename(path: &str) -> String {
 }
 
 pub fn process_info(pid: u32) -> Result<ProcessInfo, String> {
-    let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).map_err(|e| format!("OpenProcess({pid}) 失败：{e}"))?;
+    let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).map_err(|e| (if crate::i18n::en() { format!("OpenProcess({pid}) failed: {e}") } else { format!("OpenProcess({pid}) 失败：{e}") }))?;
     let mut buf = vec![0u16; 32768];
     let mut size = buf.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(h.raw(), 0, buf.as_mut_ptr(), &mut size) };
     if ok == 0 {
-        return Err(format!("无法读取进程 {pid} 的路径"));
+        return Err((if crate::i18n::en() { format!("Cannot read the path of process {pid}") } else { format!("无法读取进程 {pid} 的路径") }));
     }
     let path = from_wide(&buf[..size as usize]);
     let mut creation = FileTime::default();
@@ -436,7 +436,7 @@ pub fn process_info(pid: u32) -> Result<ProcessInfo, String> {
     let mut user = FileTime::default();
     let ok = unsafe { GetProcessTimes(h.raw(), &mut creation, &mut exit, &mut kernel, &mut user) };
     if ok == 0 {
-        return Err(format!("无法读取进程 {pid} 的创建时间"));
+        return Err((if crate::i18n::en() { format!("Cannot read the creation time of process {pid}") } else { format!("无法读取进程 {pid} 的创建时间") }));
     }
     Ok(ProcessInfo { pid, name: basename(&path), path, birth: creation.value() })
 }
@@ -518,10 +518,10 @@ pub fn query_topology() -> Result<Vec<CpuCore>, String> {
         let mut required: u32 = 0;
         let ok = GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut required, std::ptr::null_mut(), 0);
         if ok == 0 && GetLastError() != ERROR_INSUFFICIENT_BUFFER {
-            return Err("当前系统未提供 CPU Sets 接口".to_string());
+            return Err(crate::i18n::tr("当前系统未提供 CPU Sets 接口").to_string());
         }
         if required == 0 || required > 16 * 1024 * 1024 {
-            return Err("CPU Sets 缓冲区尺寸不合理".to_string());
+            return Err(crate::i18n::tr("CPU Sets 缓冲区尺寸不合理").to_string());
         }
         for _ in 0..3 {
             let mut buf = vec![0u8; required as usize];
@@ -555,12 +555,12 @@ pub fn query_topology() -> Result<Vec<CpuCore>, String> {
                 return Ok(rows);
             }
             if GetLastError() != ERROR_INSUFFICIENT_BUFFER {
-                return Err("读取 CPU Sets 失败".to_string());
+                return Err(crate::i18n::tr("读取 CPU Sets 失败").to_string());
             }
             required = required.max(returned);
         }
     }
-    Err("CPU 拓扑正在变化，请重新启动调度器".to_string())
+    Err(crate::i18n::tr("CPU 拓扑正在变化，请重新启动调度器").to_string())
 }
 
 // ---------------- process field read / write ----------------
@@ -578,7 +578,7 @@ fn birth_of(h: Handle) -> Result<u64, String> {
     let mut user = FileTime::default();
     let ok = unsafe { GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) };
     if ok == 0 {
-        return Err("GetProcessTimes 失败".to_string());
+        return Err(crate::i18n::tr("GetProcessTimes 失败").to_string());
     }
     Ok(creation.value())
 }
@@ -590,7 +590,7 @@ pub fn read_field(h: Handle, field: &str) -> Result<FieldValue, String> {
             "memory_priority" => {
                 let mut value: u32 = 0;
                 if GetProcessInformation(h, PROCESS_MEMORY_PRIORITY, &mut value as *mut u32 as *mut c_void, 4) == 0 {
-                    return Err("读取内存优先级失败".to_string());
+                    return Err(crate::i18n::tr("读取内存优先级失败").to_string());
                 }
                 Ok(FieldValue::Int(value as i64))
             }
@@ -599,14 +599,14 @@ pub fn read_field(h: Handle, field: &str) -> Result<FieldValue, String> {
                 let mut ret: u32 = 0;
                 let status = NtQueryInformationProcess(h, PROCESS_IO_PRIORITY, &mut value as *mut i32 as *mut c_void, 4, &mut ret);
                 if status < 0 || !(0..=3).contains(&value) {
-                    return Err(format!("读取进程 I/O 优先级失败：NTSTATUS 0x{:08X}", status as u32));
+                    return Err(if crate::i18n::en() { format!("Failed to read process I/O priority: NTSTATUS 0x{:08X}", status as u32) } else { format!("读取进程 I/O 优先级失败：NTSTATUS 0x{:08X}", status as u32) });
                 }
                 Ok(FieldValue::Int(value as i64))
             }
             "efficiency" => {
                 let mut state = PowerThrottlingState { version: 1, control: 0, state: 0 };
                 if GetProcessInformation(h, PROCESS_POWER_THROTTLING, &mut state as *mut PowerThrottlingState as *mut c_void, 12) == 0 {
-                    return Err("读取效率模式失败".to_string());
+                    return Err(crate::i18n::tr("读取效率模式失败").to_string());
                 }
                 if state.control & 1 == 0 {
                     Ok(FieldValue::Int(0))
@@ -620,7 +620,7 @@ pub fn read_field(h: Handle, field: &str) -> Result<FieldValue, String> {
                 let mut process_mask: usize = 0;
                 let mut system_mask: usize = 0;
                 if GetProcessAffinityMask(h, &mut process_mask, &mut system_mask) == 0 {
-                    return Err("读取亲和性失败".to_string());
+                    return Err(crate::i18n::tr("读取亲和性失败").to_string());
                 }
                 Ok(FieldValue::Int(process_mask as i64))
             }
@@ -630,10 +630,10 @@ pub fn read_field(h: Handle, field: &str) -> Result<FieldValue, String> {
                     if count == 0 {
                         return Ok(FieldValue::Ids(Vec::new()));
                     }
-                    return Err("CPU Sets 返回数量异常".to_string());
+                    return Err(crate::i18n::tr("CPU Sets 返回数量异常").to_string());
                 }
                 if GetLastError() != ERROR_INSUFFICIENT_BUFFER {
-                    return Err("系统不支持 CPU Sets".to_string());
+                    return Err(crate::i18n::tr("系统不支持 CPU Sets").to_string());
                 }
                 for _ in 0..3 {
                     let capacity = count.max(1);
@@ -641,20 +641,20 @@ pub fn read_field(h: Handle, field: &str) -> Result<FieldValue, String> {
                     let mut written = capacity;
                     if GetProcessDefaultCpuSets(h, data.as_mut_ptr(), capacity, &mut written) != 0 {
                         if written > capacity {
-                            return Err("进程 CPU Sets 返回长度无效".to_string());
+                            return Err(crate::i18n::tr("进程 CPU Sets 返回长度无效").to_string());
                         }
                         data.truncate(written as usize);
                         data.sort_unstable();
                         return Ok(FieldValue::Ids(data));
                     }
                     if GetLastError() != ERROR_INSUFFICIENT_BUFFER {
-                        return Err("读取进程 CPU Sets 失败".to_string());
+                        return Err(crate::i18n::tr("读取进程 CPU Sets 失败").to_string());
                     }
                     count = written.max(1);
                 }
-                Err("进程的 CPU Sets 正在变化".to_string())
+                Err(crate::i18n::tr("进程的 CPU Sets 正在变化").to_string())
             }
-            other => Err(format!("未知字段：{other}")),
+            other => Err((if crate::i18n::en() { format!("Unknown field: {other}") } else { format!("未知字段：{other}") })),
         }
     }
 }
@@ -664,23 +664,23 @@ pub fn write_field(h: Handle, field: &str, value: &FieldValue) -> Result<(), Str
         match (field, value) {
             ("priority", FieldValue::Int(v)) => {
                 if SetPriorityClass(h, *v as u32) == 0 {
-                    return Err(format!("SetPriorityClass 失败：{}", GetLastError()));
+                    return Err(if crate::i18n::en() { format!("SetPriorityClass failed: {}", GetLastError()) } else { format!("SetPriorityClass 失败：{}", GetLastError()) });
                 }
                 Ok(())
             }
             ("memory_priority", FieldValue::Int(v)) => {
                 if !(1..=5).contains(v) {
-                    return Err("不支持此内存优先级".to_string());
+                    return Err(crate::i18n::tr("不支持此内存优先级").to_string());
                 }
                 let data = *v as u32;
                 if SetProcessInformation(h, PROCESS_MEMORY_PRIORITY, &data as *const u32 as *const c_void, 4) == 0 {
-                    return Err(format!("设置内存优先级失败：{}", GetLastError()));
+                    return Err(if crate::i18n::en() { format!("Failed to set memory priority: {}", GetLastError()) } else { format!("设置内存优先级失败：{}", GetLastError()) });
                 }
                 Ok(())
             }
             ("io_priority", FieldValue::Int(v)) => {
                 if !(0..=3).contains(v) {
-                    return Err("不支持此 I/O 优先级".to_string());
+                    return Err(crate::i18n::tr("不支持此 I/O 优先级").to_string());
                 }
                 if *v == 3 {
                     enable_privilege("SeIncreaseBasePriorityPrivilege");
@@ -688,13 +688,13 @@ pub fn write_field(h: Handle, field: &str, value: &FieldValue) -> Result<(), Str
                 let data = *v as i32;
                 let status = NtSetInformationProcess(h, PROCESS_IO_PRIORITY, &data as *const i32 as *const c_void, 4);
                 if status < 0 {
-                    return Err(format!("设置进程 I/O 优先级失败：NTSTATUS 0x{:08X}", status as u32));
+                    return Err(if crate::i18n::en() { format!("Failed to set process I/O priority: NTSTATUS 0x{:08X}", status as u32) } else { format!("设置进程 I/O 优先级失败：NTSTATUS 0x{:08X}", status as u32) });
                 }
                 Ok(())
             }
             ("efficiency", FieldValue::Int(v)) => {
                 if !(0..=2).contains(v) {
-                    return Err("不支持此效率模式".to_string());
+                    return Err(crate::i18n::tr("不支持此效率模式").to_string());
                 }
                 let mut state = PowerThrottlingState { version: 1, control: 0, state: 0 };
                 if GetProcessInformation(h, PROCESS_POWER_THROTTLING, &mut state as *mut PowerThrottlingState as *mut c_void, 12) == 0 {
@@ -713,16 +713,16 @@ pub fn write_field(h: Handle, field: &str, value: &FieldValue) -> Result<(), Str
                     }
                 }
                 if SetProcessInformation(h, PROCESS_POWER_THROTTLING, &state as *const PowerThrottlingState as *const c_void, 12) == 0 {
-                    return Err(format!("设置效率模式失败：{}", GetLastError()));
+                    return Err(if crate::i18n::en() { format!("Failed to set efficiency mode: {}", GetLastError()) } else { format!("设置效率模式失败：{}", GetLastError()) });
                 }
                 Ok(())
             }
             ("affinity", FieldValue::Int(v)) => {
                 if *v <= 0 {
-                    return Err("亲和性掩码必须至少包含一个 CPU".to_string());
+                    return Err(crate::i18n::tr("亲和性掩码必须至少包含一个 CPU").to_string());
                 }
                 if SetProcessAffinityMask(h, *v as usize) == 0 {
-                    return Err(format!("SetProcessAffinityMask 失败：{}", GetLastError()));
+                    return Err(if crate::i18n::en() { format!("SetProcessAffinityMask failed: {}", GetLastError()) } else { format!("SetProcessAffinityMask 失败：{}", GetLastError()) });
                 }
                 Ok(())
             }
@@ -733,20 +733,20 @@ pub fn write_field(h: Handle, field: &str, value: &FieldValue) -> Result<(), Str
                     SetProcessDefaultCpuSets(h, ids.as_ptr(), ids.len() as u32)
                 };
                 if ok == 0 {
-                    return Err(format!("设置 CPU Sets 失败：{}", GetLastError()));
+                    return Err(if crate::i18n::en() { format!("Failed to set CPU Sets: {}", GetLastError()) } else { format!("设置 CPU Sets 失败：{}", GetLastError()) });
                 }
                 Ok(())
             }
-            _ => Err("字段与取值类型不匹配".to_string()),
+            _ => Err(crate::i18n::tr("字段与取值类型不匹配").to_string()),
         }
     }
 }
 
 /// Read a field from the exact process instance (PID + creation time).
 pub fn read_current(pid: u32, birth: u64, field: &str) -> Result<FieldValue, String> {
-    let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).map_err(|e| format!("OpenProcess({pid}) 失败：{e}"))?;
+    let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).map_err(|e| (if crate::i18n::en() { format!("OpenProcess({pid}) failed: {e}") } else { format!("OpenProcess({pid}) 失败：{e}") }))?;
     if birth_of(h.raw())? != birth {
-        return Err("进程已退出或 PID 已被复用".to_string());
+        return Err(crate::i18n::tr("进程已退出或 PID 已被复用").to_string());
     }
     read_field(h.raw(), field)
 }
@@ -813,9 +813,9 @@ pub fn replace_field(pid: u32, birth: u64, field: &str, expected: &FieldValue, v
             "priority" | "memory_priority" | "io_priority" | "efficiency" => PROCESS_SET_INFORMATION,
             _ => PROCESS_SET_LIMITED_INFORMATION,
         };
-    let h = open_process(pid, access).map_err(|e| format!("OpenProcess({pid}) 失败：{e}"))?;
+    let h = open_process(pid, access).map_err(|e| (if crate::i18n::en() { format!("OpenProcess({pid}) failed: {e}") } else { format!("OpenProcess({pid}) 失败：{e}") }))?;
     if birth_of(h.raw())? != birth {
-        return Err("进程已退出或 PID 已被复用".to_string());
+        return Err(crate::i18n::tr("进程已退出或 PID 已被复用").to_string());
     }
     let current = read_field(h.raw(), field)?;
     if &current != expected {
