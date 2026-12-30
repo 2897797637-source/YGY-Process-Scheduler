@@ -1677,7 +1677,7 @@ impl App {
                         };
                         let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                         ui.painter().circle_filled(r.center(), 3.0, color);
-                        ui.add(egui::Label::new(RichText::new(&e.text).size(12.5).color(if e.level == "error" { WARN } else { TEXT })));
+                        ui.add(egui::Label::new(RichText::new(crate::i18n::tr_log(&e.text)).size(12.5).color(if e.level == "error" { WARN } else { TEXT })));
                     });
                 }
             });

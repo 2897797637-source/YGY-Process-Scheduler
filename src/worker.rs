@@ -1779,7 +1779,7 @@ impl Worker {
                 let path = store::data_dir().join("YGY-audit-full.txt");
                 let mut text = String::new();
                 for e in &self.activity {
-                    text.push_str(&format!("{}  [{}]  {}\n", if e.timestamp.is_empty() { e.time.clone() } else { e.timestamp.clone() }, e.level, e.text));
+                    text.push_str(&format!("{}  [{}]  {}\n", if e.timestamp.is_empty() { e.time.clone() } else { e.timestamp.clone() }, e.level, crate::i18n::tr_log(&e.text)));
                 }
                 if let Err(e) = std::fs::create_dir_all(store::data_dir()) {
                     self.notify(&(if crate::i18n::en() { format!("Export failed: {e}") } else { format!("导出失败：{e}") }));

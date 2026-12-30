@@ -6,6 +6,7 @@
 mod engine;
 mod i18n;
 mod interrupts;
+mod log_i18n;
 mod store;
 mod tray;
 mod tweaks;
