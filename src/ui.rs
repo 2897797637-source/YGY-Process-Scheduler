@@ -1316,13 +1316,20 @@ impl App {
                 for m in &snap.embedded_plans {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&m.name).size(13.0).strong().color(TEXT));
-                        ui.label(RichText::new(if m.installed { crate::i18n::tr("已在本机") } else { crate::i18n::tr("未导入") }).size(11.5).color(if m.installed { DOT_ON } else { MUTED }));
+                        let (st, st_col) = if m.active {
+                            (crate::i18n::tr("已启用"), ACCENT)
+                        } else if m.installed {
+                            (crate::i18n::tr("已在本机"), DOT_ON)
+                        } else {
+                            (crate::i18n::tr("未导入"), MUTED)
+                        };
+                        ui.label(RichText::new(st).size(11.5).color(st_col));
                         if m.recommended {
                             ui.label(RichText::new(crate::i18n::tr("推荐")).size(11.5).color(ACCENT));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let label = if m.installed { crate::i18n::tr("启用") } else { crate::i18n::tr("导入并启用") };
-                            if ui.add_enabled(!snap.power_auto, small_button(label)).clicked() {
+                            if ui.add_enabled(!snap.power_auto && !m.active, small_button(label)).clicked() {
                                 let _ = tx2.send(Cmd::EmbeddedPlan(m.key.clone()));
                             }
                         });

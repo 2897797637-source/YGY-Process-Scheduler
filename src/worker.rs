@@ -195,6 +195,7 @@ pub struct EmbeddedPlanView {
     pub vendor: String,
     pub description: String,
     pub installed: bool,
+    pub active: bool,
     pub guid: Option<String>,
     pub recommended: bool,
 }
@@ -434,6 +435,7 @@ fn embedded_plan_views(plans: &[PowerPlan], vendor: &str) -> Vec<EmbeddedPlanVie
                 vendor: m.vendor.to_string(),
                 description: m.description.to_string(),
                 installed: existing.is_some(),
+                active: existing.map(|p| p.active).unwrap_or(false),
                 guid: existing.map(|p| p.guid.clone()),
                 recommended: vendor == m.vendor,
             }
@@ -735,6 +737,22 @@ impl Worker {
             self.refresh_power();
         }
         let target = guid.or_else(|| find_existing(&self.plans));
+        // Upgrade legacy plan names (e.g. "YGY1.1") to the canonical built-in name so the
+        // "current plan" line shows YGY（Intel）/ YGY（AMD） right after enabling.
+        if let Some(g) = &target {
+            let legacy = self.plans.iter().find(|p| &p.guid == g).map(|p| p.name.clone()).unwrap_or_default();
+            if !legacy.is_empty() && legacy != meta.name {
+                match engine::rename_plan(g, meta.name, meta.description) {
+                    Ok(()) => {
+                        self.log(&if crate::i18n::en() { format!("Renamed power plan {} to {}", legacy, meta.name) } else { format!("已将电源计划 {} 重命名为 {}", legacy, meta.name) }, "info");
+                        self.refresh_power();
+                    }
+                    Err(e) => {
+                        self.log(&(if crate::i18n::en() { format!("Could not rename power plan {}: {}", legacy, e) } else { format!("重命名电源计划 {} 失败：{}", legacy, e) }), "warn");
+                    }
+                }
+            }
+        }
         match target {
             Some(g) => {
                 if self.prev_plan.is_none() {
@@ -2252,5 +2270,25 @@ impl Worker {
         if let Ok(mut guard) = self.shared.lock() {
             *guard = snap;
         }
+    }
+}
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_views_report_installed_active_and_legacy_alias() {
+        let plans = vec![
+            PowerPlan { guid: "381b4222-f694-41f0-9685-ff5bb260df2e".into(), name: "平衡".into(), active: false },
+            PowerPlan { guid: "97e1cc2c-cf2c-4f17-b56b-0a537bd7d333".into(), name: "YGY（AMD）".into(), active: false },
+            PowerPlan { guid: "1a90178b-aefa-49ba-8e4a-089b7d3f83e8".into(), name: "YGY1.1".into(), active: true },
+        ];
+        let views = embedded_plan_views(&plans, "intel");
+        let amd = views.iter().find(|v| v.key == "amd").unwrap();
+        assert!(amd.installed && !amd.active && !amd.recommended);
+        let intel = views.iter().find(|v| v.key == "intel").unwrap();
+        assert!(intel.installed && intel.active && intel.recommended, "legacy YGY1.1 must count as the Intel plan and be marked active");
+        assert_eq!(intel.guid.as_deref(), Some("1a90178b-aefa-49ba-8e4a-089b7d3f83e8"));
     }
 }
