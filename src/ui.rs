@@ -540,13 +540,37 @@ impl App {
 
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(vec2(main_w, avail_h), Layout::top_down(Align::LEFT), |ui| {
+                let inner_w = (main_w - 24.0).max(320.0);
+                let col_gap = 10.0_f32;
+                let col_pid = 50.0_f32;
+                let col_cpu = 58.0_f32;
+                let col_mem = 74.0_f32;
+                let col_pri = 66.0_f32;
+                let col_eff = 56.0_f32;
+                let col_name = (inner_w - (col_pid + col_cpu + col_mem + col_pri + col_eff) - col_gap * 5.0).clamp(120.0, 320.0);
+                // Header and rows share the exact same column widths and alignment, so they line up.
+                let cell = |ui: &mut Ui, w: f32, align: Align, text: &str, size: f32, color: Color32| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+                    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(size), color);
+                    let x = match align {
+                        Align::Min => rect.left(),
+                        Align::Max => rect.right() - galley.size().x,
+                        Align::Center => rect.center().x - galley.size().x / 2.0,
+                    };
+                    let y = rect.center().y - galley.size().y / 2.0;
+                    let clip = rect.intersect(ui.clip_rect());
+                    ui.painter().with_clip_rect(clip).galley(pos2(x, y), galley, color);
+                };
                 Frame::none().fill(PANEL).rounding(Rounding::same(10.0)).inner_margin(Margin::symmetric(12.0, 7.0)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    egui::Grid::new("proc-head").num_columns(6).spacing([10.0, 4.0]).show(ui, |ui| {
-                        for (t, w) in [("PID".to_string(), 50.0), (crate::i18n::tr("进程"), 190.0), ("CPU".to_string(), 58.0), (crate::i18n::tr("工作集"), 74.0), (crate::i18n::tr("优先级"), 66.0), (crate::i18n::tr("效率"), 56.0)] {
-                            ui.add_sized([w, 18.0], egui::Label::new(RichText::new(t).size(11.0).strong().color(MUTED)));
-                        }
-                        ui.end_row();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = col_gap;
+                        cell(ui, col_pid, Align::Min, "PID", 11.0, MUTED);
+                        cell(ui, col_name, Align::Min, &crate::i18n::tr("进程"), 11.0, MUTED);
+                        cell(ui, col_cpu, Align::Max, "CPU", 11.0, MUTED);
+                        cell(ui, col_mem, Align::Max, &crate::i18n::tr("工作集"), 11.0, MUTED);
+                        cell(ui, col_pri, Align::Min, &crate::i18n::tr("优先级"), 11.0, MUTED);
+                        cell(ui, col_eff, Align::Min, &crate::i18n::tr("效率"), 11.0, MUTED);
                     });
                 });
                 ui.add_space(4.0);
@@ -554,28 +578,33 @@ impl App {
                 capsule_scroll(ui, "procs-scroll", scroll, |ui| {
                     Frame::none().fill(PANEL).rounding(Rounding::same(10.0)).inner_margin(Margin::symmetric(12.0, 7.0)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        egui::Grid::new("proc-rows").num_columns(6).spacing([10.0, 3.0]).show(ui, |ui| {
-                            for p in &rows {
-                                let is_sel = selected == Some((p.pid, p.birth));
-                                let dim = if p.editable { TEXT } else { Color32::from_rgb(0x8a, 0x8a, 0x90) };
-                                ui.add_sized([50.0, 20.0], egui::Label::new(RichText::new(p.pid.to_string()).size(12.0).color(MUTED)));
+                        for p in &rows {
+                            let is_sel = selected == Some((p.pid, p.birth));
+                            let dim = if p.editable { TEXT } else { Color32::from_rgb(0x8a, 0x8a, 0x90) };
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = col_gap;
+                                cell(ui, col_pid, Align::Min, &p.pid.to_string(), 12.0, MUTED);
                                 let name_text = if p.pid == snap.foreground { if crate::i18n::en() { format!("{} · foreground", p.name) } else { format!("{} · 前台", p.name) } } else { p.name.clone() };
-                                let resp = ui.add_sized(
-                                    [190.0, 20.0],
-                                    egui::SelectableLabel::new(is_sel, RichText::new(name_text).size(12.5).color(if is_sel { Color32::from_rgb(0x10, 0x10, 0x12) } else { dim })),
-                                );
-                                if resp.clicked() {
+                                let (rect, resp) = ui.allocate_exact_size(vec2(col_name, 20.0), Sense::click());
+                                if is_sel {
+                                    ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(0x33, 0x4b, 0x63));
+                                }
+                                let name_color = if is_sel { Color32::from_rgb(0xf3, 0xf3, 0xf4) } else { dim };
+                                let galley = ui.painter().layout_no_wrap(name_text, FontId::proportional(12.5), name_color);
+                                let clip = rect.intersect(ui.clip_rect());
+                                ui.painter().with_clip_rect(clip).galley(pos2(rect.left() + 2.0, rect.center().y - galley.size().y / 2.0), galley, name_color);
+                                if resp.on_hover_text(&p.name).clicked() {
                                     clicked = Some((p.pid, p.birth));
                                 }
-                                ui.add_sized([58.0, 20.0], egui::Label::new(RichText::new(format!("{:.1}%", p.cpu)).size(12.0).color(if p.cpu >= 1.0 { ACCENT } else { dim })));
-                                ui.add_sized([74.0, 20.0], egui::Label::new(RichText::new(format!("{:.0} MB", p.memory_mb)).size(12.0).color(MUTED)));
+                                cell(ui, col_cpu, Align::Max, &format!("{:.1}%", p.cpu), 12.0, if p.cpu >= 1.0 { ACCENT } else { dim });
+                                cell(ui, col_mem, Align::Max, &format!("{:.0} MB", p.memory_mb), 12.0, MUTED);
                                 let pri = if p.priority > 0 { engine::priority_label(p.priority) } else { "—".to_string() };
-                                ui.add_sized([66.0, 20.0], egui::Label::new(RichText::new(pri).size(12.0).color(dim)));
+                                cell(ui, col_pri, Align::Min, &pri, 12.0, dim);
                                 let eco_txt = if p.efficiency == 1 { crate::i18n::tr("Eco 开") } else { "—".to_string() };
-                                ui.add_sized([56.0, 20.0], egui::Label::new(RichText::new(eco_txt).size(12.0).color(if p.efficiency == 1 { Color32::from_rgb(0x8f, 0xd6, 0xb0) } else { MUTED })));
-                                ui.end_row();
-                            }
-                        });
+                                cell(ui, col_eff, Align::Min, &eco_txt, 12.0, if p.efficiency == 1 { Color32::from_rgb(0x8f, 0xd6, 0xb0) } else { MUTED });
+                            });
+                            ui.add_space(3.0);
+                        }
                     });
                 });
             });
