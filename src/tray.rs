@@ -8,12 +8,12 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use eframe::egui;
 use crate::winapi::wide;
-use crate::worker::Cmd;
+use crate::worker::{Cmd, Snapshot};
 
 type Hwnd = isize;
 type Hinstance = isize;
@@ -44,6 +44,9 @@ const SM_CXSMICON: i32 = 49;
 const SM_CYSMICON: i32 = 50;
 
 const MF_STRING: u32 = 0x0000;
+const MF_GRAYED: u32 = 0x0001;
+const MF_DISABLED: u32 = 0x0002;
+const MF_POPUP: u32 = 0x0010;
 const MF_SEPARATOR: u32 = 0x0800;
 const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
@@ -184,6 +187,7 @@ extern "system" {
 struct Shared {
     ctx: egui::Context,
     tx: Sender<Cmd>,
+    shared: Arc<Mutex<Snapshot>>,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -213,8 +217,8 @@ pub fn wake_existing() -> bool {
 }
 
 /// Start the tray thread. Must be called once from the UI thread.
-pub fn start(ctx: egui::Context, tx: Sender<Cmd>, show_icon: bool) {
-    let _ = SHARED.set(Shared { ctx, tx });
+pub fn start(ctx: egui::Context, tx: Sender<Cmd>, show_icon: bool, shared: Arc<Mutex<Snapshot>>) {
+    let _ = SHARED.set(Shared { ctx, tx, shared });
     unsafe {
         let name = wide(SHOW_EVENT_NAME);
         let ev = CreateEventW(std::ptr::null(), 0, 0, name.as_ptr());
@@ -392,11 +396,58 @@ unsafe fn send_cmd(cmd: Cmd) {
     }
 }
 
+/// Telemetry + plan list shown in the tray context menu (pure data, unit-tested).
+fn menu_data(shared: &Arc<Mutex<Snapshot>>) -> (String, String, Vec<(String, String, bool)>) {
+    match shared.lock().ok() {
+        Some(snap) => (
+            snap.cpu_total.map(|v| format!("{:.1}%", v)).unwrap_or_else(|| "—".to_string()),
+            snap.mem_percent.map(|v| format!("{:.1}%", v)).unwrap_or_else(|| "—".to_string()),
+            snap.plans.iter().map(|p| (p.guid.clone(), p.name.clone(), p.active)).collect(),
+        ),
+        None => ("—".to_string(), "—".to_string(), Vec::new()),
+    }
+}
+
+fn plan_menu_label(name: &str, active: bool) -> String {
+    if active {
+        format!("● {}", name)
+    } else {
+        format!("   {}", name)
+    }
+}
+
 unsafe fn show_menu(hwnd: Hwnd) {
     let menu = CreatePopupMenu();
     if menu == 0 {
         return;
     }
+    // Live telemetry from the worker snapshot (the same numbers as the diagnostics page).
+    let (cpu_txt, mem_txt, plans) = match SHARED.get() {
+        Some(s) => menu_data(&s.shared),
+        None => ("—".to_string(), "—".to_string(), Vec::new()),
+    };
+    let cpu_line = wide(&format!("{}  {}", crate::i18n::tr("CPU 总负载"), cpu_txt).replace('&', "&&"));
+    let mem_line = wide(&format!("{}  {}", crate::i18n::tr("内存占用"), mem_txt).replace('&', "&&"));
+    AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, cpu_line.as_ptr());
+    AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, mem_line.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+
+    // Quick power-plan switching: one submenu entry per plan, the active one is checked.
+    let sub = CreatePopupMenu();
+    let base_id: u32 = 1000;
+    for (i, (_, name, active)) in plans.iter().enumerate() {
+        let label = plan_menu_label(name, *active);
+        let flags = if *active { MF_STRING | MF_GRAYED } else { MF_STRING };
+        let item = wide(&label.replace('&', "&&"));
+        AppendMenuW(sub, flags, (base_id + i as u32) as usize, item.as_ptr());
+    }
+    if plans.is_empty() {
+        AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, wide("—").as_ptr());
+    }
+    let plans_cap = wide(&crate::i18n::tr("电源计划").replace('&', "&&"));
+    AppendMenuW(menu, MF_POPUP, sub as usize, plans_cap.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+
     let open = wide(&crate::i18n::tr("打开主窗口").replace('&', "&&"));
     let toggle = wide(&crate::i18n::tr("启动 / 暂停调度").replace('&', "&&"));
     let quit = wide(&crate::i18n::tr("退出并恢复").replace('&', "&&"));
@@ -415,6 +466,14 @@ unsafe fn show_menu(hwnd: Hwnd) {
         1 => show_window(),
         2 => send_cmd(Cmd::ToggleRunning),
         3 => send_cmd(Cmd::QuitAndRestore),
+        c if c >= base_id as i32 && (c as usize) < base_id as usize + plans.len() => {
+            let idx = c as usize - base_id as usize;
+            if let Some((guid, _, active)) = plans.get(idx) {
+                if !*active {
+                    send_cmd(Cmd::SetPowerPlan(guid.clone()));
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -490,5 +549,38 @@ fn tray_thread(show_event: isize, show_icon: bool) {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use crate::engine::PowerPlan;
+
+    #[test]
+    fn tray_menu_shows_cpu_memory_and_power_plans() {
+        let shared = Arc::new(Mutex::new(Snapshot::empty()));
+        let (cpu, mem, plans) = menu_data(&shared);
+        assert_eq!(cpu, "—");
+        assert_eq!(mem, "—");
+        assert!(plans.is_empty());
+        {
+            let mut snap = shared.lock().unwrap();
+            snap.cpu_total = Some(35.2);
+            snap.mem_percent = Some(59.0);
+            snap.plans = vec![
+                PowerPlan { guid: "381b4222-f694-41f0-9685-ff5bb260df2e".into(), name: "平衡".into(), active: false },
+                PowerPlan { guid: "1a90178b-aefa-49ba-8e4a-089b7d3f83e8".into(), name: "YGY（Intel）".into(), active: true },
+                PowerPlan { guid: "97e1cc2c-cf2c-4f17-b56b-0a537bd7d333".into(), name: "YGY（AMD）".into(), active: false },
+            ];
+        }
+        let (cpu, mem, plans) = menu_data(&shared);
+        assert_eq!(cpu, "35.2%");
+        assert_eq!(mem, "59.0%");
+        assert_eq!(plans.len(), 3);
+        assert!(plans[1].2 && !plans[0].2 && !plans[2].2);
+        assert_eq!(plan_menu_label(&plans[1].1, true), "● YGY（Intel）");
+        assert_eq!(plan_menu_label(&plans[0].1, false), "   平衡");
+        assert_eq!(plans[2].0, "97e1cc2c-cf2c-4f17-b56b-0a537bd7d333");
     }
 }

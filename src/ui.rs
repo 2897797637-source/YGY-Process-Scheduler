@@ -380,7 +380,7 @@ impl App {
         let shared = Arc::new(Mutex::new(Snapshot::empty()));
         crate::worker::spawn(ctx.clone(), rx, shared.clone());
         let show_tray = crate::store::Settings::load(crate::store::settings_path()).bool_of("showTrayIcon", true);
-        crate::tray::start(ctx.clone(), tx.clone(), show_tray);
+        crate::tray::start(ctx.clone(), tx.clone(), show_tray, shared.clone());
 
         App {
             tx,
